@@ -28,7 +28,6 @@ from decimal import Decimal
 
 from django.utils import timezone
 
-from curriculum.models import AcademicYear
 from skills.models import Chunk, Prerequisite
 from . import engine, trace
 from .evaluation import evaluate_group
@@ -36,7 +35,7 @@ from .models import (
     Decision, EngineSettings, ErrorCategory, ExerciseGroup, Intervention, LogAnswer,
     MasteryLevel, PrerequisiteReturn, StudentProgress,
 )
-from .path import skill_is_open
+from .path import open_week_for_subject, skill_is_open, subject_of_skill
 
 MASTERED = StudentProgress.Status.MASTERED
 
@@ -271,7 +270,7 @@ def find_prerequisite(student, skill, dominant_error):
     if not prereqs:
         return None, None, "لا توجد مهارة سابقة مرتبطة بهذه المهارة."
 
-    week = AcademicYear.current_week()
+    week = open_week_for_subject(student, subject_of_skill(skill))
     progress_by_skill = {
         p.skill_id: p for p in StudentProgress.objects.filter(
             student=student, skill_id__in=[p.prerequisite_id for p in prereqs],
@@ -283,7 +282,7 @@ def find_prerequisite(student, skill, dominant_error):
         related = [t for t in related if t] or [ErrorCategory.CONCEPT, ErrorCategory.PROCEDURE]
         if dominant_error not in related:
             continue
-        if not skill_is_open(p.prerequisite, week):
+        if not skill_is_open(student, p.prerequisite, week):
             continue
         pre_progress = progress_by_skill.get(p.prerequisite_id)
         if pre_progress and pre_progress.status == MASTERED:

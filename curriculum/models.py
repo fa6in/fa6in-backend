@@ -280,8 +280,9 @@ class Goal(models.Model):
 class AcademicYear(models.Model):
     """
     Année scolaire : sa date de début sert à calculer la semaine courante
-    du programme. Les leçons s'ouvrent pour l'étudiant selon leur semaine
-    (Lesson.week / programme_weeks), pas selon la fin de la leçon précédente.
+    du programme (information). L'ouverture des leçons pour l'étudiant ne
+    dépend PAS du calendrier mais de sa progression semaine par semaine
+    (voir assessment/path.py).
     """
     name = models.CharField(_('السنة الدراسية'), max_length=50, db_comment="Ex: '2026-2027'")
     start_date = models.DateField(

@@ -15,7 +15,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from curriculum.models import AcademicYear, Unit
+from curriculum.models import Unit
 from curriculum.views import IsTeacherOrAdminOrReadOnly
 from skills.models import Skill, Prerequisite, Chunk
 from skills.serializers import ChunkSerializer
@@ -56,19 +56,20 @@ def _ensure_can_act_for_student(request, student):
 
 def _locked_skill_response(request, skill):
     """
-    403 si la leçon de la skill n'est pas encore ouverte (semaine du
-    programme pas encore atteinte). Les enseignants/admins ne sont pas
+    403 si la leçon de la skill n'est pas encore ouverte pour l'étudiant
+    (il n'a pas encore terminé les leçons des semaines précédentes). Les enseignants/admins ne sont pas
     concernés (prévisualisation du contenu).
     """
     staff_roles = (User.Role.ADMIN, User.Role.REGIONAL_ADMIN, User.Role.TEACHER)
     if request.user.role in staff_roles:
         return None
-    week = AcademicYear.current_week()
-    if student_path.skill_is_open(skill, week):
+    student = request.user
+    week = student_path.open_week_for_subject(student, student_path.subject_of_skill(skill))
+    if student_path.skill_is_open(student, skill, week):
         return None
     return Response(
         {
-            'detail': "Cette leçon n'est pas encore ouverte.",
+            'detail': "Cette leçon n'est pas encore ouverte : terminez d'abord les leçons des semaines précédentes.",
             'code': 'lesson_locked',
             'opens_week': student_path.lesson_week(skill.goal.lesson),
             'current_week': week,

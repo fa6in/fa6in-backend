@@ -5,14 +5,17 @@ Parcours de l'étudiant (écrans S1 "الرئيسية", S2 "مساري" et S3 "�
 المهارات" du design) : calcule, pour un étudiant et une matière, l'état de
 chaque unité / leçon / skill à partir de StudentProgress et du calendrier.
 
-Règles d'ouverture (progression par SEMAINE du programme) :
-- Une leçon est ouverte dès que sa semaine (Lesson.week, sinon la plus
-  petite de Lesson.programme_weeks) est atteinte : semaine <= semaine
-  courante (AcademicYear.current_week). Elle n'attend PAS la fin de la
-  leçon précédente : deux leçons de la même semaine, même dans deux
-  unités différentes, sont ouvertes en même temps.
-- Une leçon sans semaine renseignée, ou l'absence de calendrier configuré,
-  ne verrouille rien.
+Règles d'ouverture (progression SUCCESSIVE par semaine du programme) :
+- Chaque leçon publiée a une semaine (Lesson.week, sinon la plus petite de
+  Lesson.programme_weeks). Seules les leçons de la "semaine ouverte" de
+  l'étudiant (et des semaines précédentes) sont accessibles.
+- Semaine ouverte = la plus petite semaine qui contient encore une leçon
+  non terminée par l'étudiant (dans la matière). Quand l'étudiant termine
+  toutes les leçons de la semaine 1, la semaine 2 s'ouvre, et ainsi de suite.
+  Deux leçons de la même semaine, même dans deux unités différentes,
+  s'ouvrent en même temps.
+- Une leçon sans semaine renseignée n'est pas verrouillée et ne bloque pas
+  l'ouverture des semaines suivantes.
 - Une unité est ouverte dès qu'au moins une de ses leçons est ouverte.
 - Toutes les skills d'une leçon ouverte sont ouvertes. Les prérequis non
   maîtrisés sont seulement signalés (missing_prerequisites) : c'est le
@@ -25,7 +28,7 @@ from collections import defaultdict
 
 from django.db.models import Q
 
-from curriculum.models import AcademicYear, Goal, Lesson, Subject
+from curriculum.models import Goal, Lesson, Subject
 from skills.models import Prerequisite, Skill
 from users.models import StudentProfile
 from .models import StudentProgress
@@ -57,6 +60,9 @@ def _skill_sort_key(skill):
     )
 
 
+_UNSET_WEEK = object()
+
+
 def lesson_week(lesson):
     """Semaine d'ouverture d'une leçon (None si non renseignée)."""
     if lesson.week:
@@ -70,22 +76,53 @@ def lesson_week(lesson):
     return min(weeks) if weeks else None
 
 
-def lesson_is_open(lesson, current_week):
+def lesson_is_open(lesson, open_week):
+    """Vrai si la leçon est accessible quand la semaine ouverte est `open_week`."""
     week = lesson_week(lesson)
-    return current_week is None or week is None or week <= current_week
+    return open_week is None or week is None or week <= open_week
 
 
-def skill_is_open(skill, current_week=None):
-    """Vrai si la leçon de la skill est ouverte à la semaine courante."""
-    if current_week is None:
-        current_week = AcademicYear.current_week()
-    return lesson_is_open(skill.goal.lesson, current_week)
+def _published_lessons(subject):
+    return list(
+        Lesson.objects.filter(unit__subject=subject, unit__is_published=True, is_published=True)
+        .order_by('order_index', 'id')
+    )
 
 
-_UNSET = object()
+def compute_open_week(lessons, skills_by_lesson, mastered_ids):
+    """
+    Semaine ouverte : plus petite semaine ayant une leçon non terminée
+    (toutes ses skills ne sont pas maîtrisées). None = tout est terminé ou
+    aucune semaine n'est renseignée (rien n'est verrouillé).
+    """
+    pending = [
+        lesson_week(l) for l in lessons
+        if lesson_week(l) is not None
+        and not all(s_id in mastered_ids for s_id in skills_by_lesson.get(l.id, []))
+    ]
+    return min(pending) if pending else None
 
 
-def build_subject_path(student, subject, current_week=_UNSET):
+def open_week_for_subject(student, subject):
+    """Semaine ouverte d'un étudiant pour une matière (voir compute_open_week)."""
+    lessons = _published_lessons(subject)
+    skills_by_lesson = defaultdict(list)
+    for skill_id, lesson_id in Skill.objects.filter(goal__lesson__in=lessons).values_list('id', 'goal__lesson_id'):
+        skills_by_lesson[lesson_id].append(skill_id)
+    mastered_ids = set(
+        StudentProgress.objects.filter(student=student, status=MASTERED).values_list('skill_id', flat=True)
+    )
+    return compute_open_week(lessons, skills_by_lesson, mastered_ids)
+
+
+def skill_is_open(student, skill, open_week=_UNSET_WEEK):
+    """Vrai si la leçon de la skill est ouverte pour l'étudiant."""
+    if open_week is _UNSET_WEEK:
+        open_week = open_week_for_subject(student, subject_of_skill(skill))
+    return lesson_is_open(skill.goal.lesson, open_week)
+
+
+def build_subject_path(student, subject):
     """
     Retourne la structure complète du parcours d'une matière :
 
@@ -102,7 +139,7 @@ def build_subject_path(student, subject, current_week=_UNSET):
                           'missing_prerequisites': [Skill]}],
           }],
       }],
-      'current_week': int|None,
+      'current_week': int|None,  # semaine ouverte pour l'étudiant
     }
 
     Statut d'une skill : 'mastered' | 'in_progress' | 'available' | 'locked'.
@@ -111,8 +148,6 @@ def build_subject_path(student, subject, current_week=_UNSET):
     lessons = list(
         Lesson.objects.filter(unit__in=units, is_published=True).order_by('order_index', 'id')
     )
-    if current_week is _UNSET:
-        current_week = AcademicYear.current_week()
     skills = list(
         Skill.objects.filter(goal__lesson__in=lessons).select_related('goal', 'goal__lesson')
     )
@@ -136,6 +171,11 @@ def build_subject_path(student, subject, current_week=_UNSET):
     def is_mastered(skill_id):
         p = progress_by_skill.get(skill_id)
         return bool(p and p.status == MASTERED)
+
+    mastered_ids = {s_id for s_id, p in progress_by_skill.items() if p.status == MASTERED}
+    current_week = compute_open_week(
+        lessons, {l_id: [s.id for s in sk] for l_id, sk in skills_by_lesson.items()}, mastered_ids,
+    )
 
     path_units = []
     for unit in units:

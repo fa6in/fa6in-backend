@@ -16,15 +16,13 @@ Scénario du design FATIN côté étudiant (S1 → S8) et côté enseignant
   candidats prérequis avec détection de cycle.
 """
 
-from datetime import timedelta
 from decimal import Decimal
 
 from django.urls import reverse
-from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from curriculum.models import AcademicYear, Stage, Level, Subject, Unit, Lesson, Goal
+from curriculum.models import Stage, Level, Subject, Unit, Lesson, Goal
 from skills.models import Skill, Prerequisite, Chunk
 from users.models import User, StudentProfile
 from .evaluation import dominant_error_type, evaluate_results
@@ -106,41 +104,41 @@ class FatinFlowTestCase(APITestCase):
 
     # ---- S2 / S3 : parcours et verrouillage --------------------------
 
-    def set_week(self, week):
-        """Fixe la semaine courante du programme à `week`."""
-        AcademicYear.objects.create(
-            name='2026-2027', is_current=True,
-            start_date=timezone.localdate() - timedelta(days=7 * (week - 1)),
-        )
-
-    def test_lessons_open_by_week_not_by_completion(self):
+    def test_weeks_open_successively_on_completion(self):
         # L01 (U01) et L03 (U02) sont en semaine 1, L02 (U01) en semaine 2.
         Lesson.objects.filter(pk__in=[self.l1.pk, self.l3.pk]).update(week=1)
         Lesson.objects.filter(pk=self.l2.pk).update(programme_weeks=[2, 3])
-        self.set_week(1)
         self.client.force_authenticate(self.student)
         data = self.client.get(self.url('student-path')).data
 
         self.assertEqual(data['current_week'], 1)
         u1, u2 = data['units']
-        # Même semaine, unités différentes : les deux leçons sont ouvertes
-        # sans que U01 soit terminée.
+        # Semaine 1 : les deux leçons de la semaine 1 (unités différentes)
+        # sont ouvertes, la leçon de la semaine 2 est fermée.
         self.assertEqual([l['status'] for l in u1['lessons']], ['current', 'locked'])
         self.assertEqual(u1['lessons'][1]['week'], 2)
         self.assertEqual(u1['next_opening_week'], 2)
         self.assertEqual(u2['status'], 'available')
         self.assertEqual(u2['lessons'][0]['status'], 'current')
 
-        # Une leçon de la semaine suivante reste fermée côté séance.
         resp = self.client.get(self.url('student-next-action'), {'skill': self.s_add_same.id})
         self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(resp.data['opens_week'], 2)
 
-        # Semaine 2 : L02 s'ouvre même si L01 n'est pas maîtrisée.
-        AcademicYear.objects.all().delete()
-        self.set_week(2)
-        u1 = self.client.get(self.url('student-path')).data['units'][0]
-        self.assertEqual([l['status'] for l in u1['lessons']], ['current', 'current'])
+        # Terminer seulement L01 ne suffit pas : L03 (semaine 1) reste à faire.
+        self.master(self.s_concept)
+        self.master(self.s_repr)
+        data = self.client.get(self.url('student-path')).data
+        self.assertEqual(data['current_week'], 1)
+        self.assertEqual(data['units'][0]['lessons'][1]['status'], 'locked')
+
+        # Toute la semaine 1 terminée : la semaine 2 s'ouvre.
+        self.master(self.s_mult)
+        data = self.client.get(self.url('student-path')).data
+        self.assertEqual(data['current_week'], 2)
+        self.assertEqual([l['status'] for l in data['units'][0]['lessons']], ['done', 'current'])
+        resp = self.client.get(self.url('student-next-action'), {'skill': self.s_add_same.id})
+        self.assertNotEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_prerequisite_is_reported_but_does_not_lock(self):
         self.client.force_authenticate(self.student)

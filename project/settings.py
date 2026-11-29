@@ -460,5 +460,5 @@ LOCALE_PATHS = [
 
 # Calendrier scolaire : date (YYYY-MM-DD) de début de la semaine 1 du
 # programme, utilisée si aucune AcademicYear "courante" n'existe en base.
-# Les leçons s'ouvrent selon Lesson.week <= semaine courante.
+# (Informatif : l'ouverture des leçons suit la progression, voir assessment/path.py.)
 SCHOOL_YEAR_START = os.environ.get('SCHOOL_YEAR_START') or None
