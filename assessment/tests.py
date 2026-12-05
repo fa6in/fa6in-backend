@@ -314,7 +314,7 @@ class FatinFlowTestCase(APITestCase):
         self.answer(Chunk.objects.get(pk=simple['chunk']['id']), 'صح')
         self.assertEqual(self.nxt(skill)['intervention']['step'], 'applied_exercise')
 
-    def test_exhausted_exercises_return_to_related_prerequisite(self):
+    def test_all_wrong_exercises_return_to_prerequisite(self):
         skill = self.s_add_diff
         self.exercises(skill, ['concept'] * 4)
         self.start(skill)
@@ -334,18 +334,60 @@ class FatinFlowTestCase(APITestCase):
         ret = PrerequisiteReturn.objects.get(from_skill=skill)
         self.assertEqual(ret.status, PrerequisiteReturn.Status.COMPLETED)
 
-    def test_careless_errors_never_trigger_a_prerequisite_return(self):
+    def test_all_wrong_returns_to_prerequisite_whatever_the_error_type(self):
         skill = self.s_add_diff  # a un prérequis non maîtrisé
-        self.exercises(skill, ['careless', 'concept', 'careless', 'concept'])
+        self.exercises(skill, ['careless', 'concept', 'careless', 'concept', 'careless'] + ['concept'] * 5)
         self.start(skill)
-        results = self.play(skill, [False] * 4)[1]
+        # Exercices restants, erreur careless dominante : retour quand même au prérequis.
+        results = self.play(skill, [False] * 5)[1]
         evaluation = results[-1]['evaluation']
-        self.assertEqual(evaluation['dominant_error_type'], 'careless')  # égalité 2/2
+        self.assertEqual(evaluation['dominant_error_type'], 'careless')
+        self.assertEqual(evaluation['decision'], 'prerequisite_return')
+        self.assertEqual(results[-1]['redirect']['skill']['code'], 'SK-U01-L02-C01')
+        self.assertTrue(results[-1]['redirect']['can_skip'])
+        self.assertEqual(self.nxt(skill)['action'], 'redirect_to_prerequisite')
+
+    def test_not_mastered_returns_to_exercises_not_prerequisite(self):
+        skill = self.s_add_diff  # a un prérequis non maîtrisé
+        self.exercises(skill, ['concept'] * 4)
+        self.start(skill)
+        # Une seule bonne réponse, exercices épuisés : retour aux exercices.
+        results = self.play(skill, [True, False, False, False])[1]
+        evaluation = results[-1]['evaluation']
         self.assertEqual(evaluation['decision'], 'teacher_review')
-        self.assertTrue(evaluation['teacher_review'])
         self.assertIsNone(results[-1]['redirect'])
+        self.assertFalse(PrerequisiteReturn.objects.filter(
+            from_skill=skill, status=PrerequisiteReturn.Status.ACTIVE).exists())
         step = self.nxt(skill)
-        self.assertEqual((step['mode'], step['intervention']['step']), ('intervention', 'careless_exercise'))
+        self.assertEqual((step['action'], step['mode']), ('show_chunk', 'intervention'))
+
+    def test_student_can_skip_prerequisite_and_move_to_another_skill(self):
+        skill = self.s_add_diff
+        self.exercises(skill, ['concept'] * 4)
+        self.start(skill)
+        self.play(skill, [False] * 4)
+        nxt = self.nxt(skill)
+        self.assertEqual(nxt['action'], 'redirect_to_prerequisite')
+        self.assertTrue(nxt['can_skip'])
+        self.assertIsNotNone(nxt['alternative_skill'])
+        self.assertNotIn(nxt['alternative_skill']['id'], (skill.id, self.s_add_same.id))
+
+        resp = self.client.post(self.url('student-skip-prerequisite'), {'skill': skill.id})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data['skipped_prerequisite']['code'], 'SK-U01-L02-C01')
+        self.assertEqual(resp.data['next_skill']['id'], nxt['alternative_skill']['id'])
+        self.assertEqual(PrerequisiteReturn.objects.get(from_skill=skill).status, 'skipped')
+
+        # Une autre skill est accessible sans faire le prérequis...
+        other = Skill.objects.get(pk=resp.data['next_skill']['id'])
+        self.assertEqual(self.nxt(other)['action'], 'show_chunk')
+        # ... et la skill d'origine n'est plus bloquée : nouveau cycle d'exercices.
+        step = self.nxt(skill)
+        self.assertEqual((step['action'], step['mode']), ('show_chunk', 'group'))
+
+        # Rien à sauter : 400.
+        resp = self.client.post(self.url('student-skip-prerequisite'), {'skill': skill.id})
+        self.assertEqual(resp.status_code, 400)
 
     def test_no_suitable_prerequisite_is_logged_for_teacher_review(self):
         skill = self.s_concept  # aucun prérequis

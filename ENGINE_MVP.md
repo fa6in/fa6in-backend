@@ -16,8 +16,14 @@ Groupe d'exercices -> Évaluation -> Décision -> Intervention -> Nouveau groupe
 | Low / Medium + erreur dominante concept / procedure / careless | `intervention` (séquence fixe, section 6) |
 | High, streak insuffisant | `verify_streak` : un exercice de plus, puis réévaluation |
 | High + streak atteint | `mastered` |
-| Exercices épuisés, non maîtrisé, prérequis lié à l'erreur | `prerequisite_return` |
-| Exercices épuisés, pas de prérequis adapté (ou erreur careless) | `teacher_review` + intervention + nouveau cycle |
+| **Tous** les exercices du groupe faux (0 %), quel que soit le type d'erreur, prérequis non maîtrisé existant | `prerequisite_return` |
+| Exercices épuisés, non maîtrisé (quel que soit le type d'erreur) | `teacher_review` + intervention + nouveau cycle (retour aux exercices) |
+
+L'étudiant renvoyé au prérequis peut **passer à une autre skill sans le faire** :
+`POST /api/students/{id}/skip-prerequisite/` `{"skill": <skill d'origine>}` → le retour passe en
+`skipped`, la réponse contient `next_skill` ; revenir sur la skill d'origine relance un nouveau cycle.
+Les réponses de redirection (`redirect` de `/answer/`, `redirect_to_prerequisite` de `/next-action/`)
+contiennent `can_skip: true` et `alternative_skill`.
 
 - Mastery = justes / total **du dernier groupe** (`progress.mastery`).
 - Égalité d'erreurs : Careless > Procedure > Concept.

@@ -115,6 +115,7 @@ WSGI_APPLICATION = 'project.wsgi.application'
 
 # Configuration lue depuis les variables d'environnement (fichier .env,
 # jamais commité). Sans DB_HOST : SQLite local (db.sqlite3).
+
 if os.environ.get("DB_HOST"):
     DATABASES = {
         "default": {
@@ -136,6 +137,13 @@ else:
         }
     }
 
+
+# DATABASES = {
+#     'default': {
+#         'ENGINE': 'django.db.backends.sqlite3',
+#         'NAME': BASE_DIR / 'db.sqlite3',
+#     }
+# }
 
 # Password validation
 # https://docs.djangoproject.com/en/4.2/ref/settings/#auth-password-validators

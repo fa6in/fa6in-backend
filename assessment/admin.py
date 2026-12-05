@@ -90,7 +90,11 @@ class LearningTraceAdmin(admin.ModelAdmin):
     readonly_fields = [f.name for f in LearningTrace._meta.fields]
 
     def has_delete_permission(self, request, obj=None):
-        return False  # historique (section 9) : jamais supprimé
+        # Historique (section 9) : protege contre la suppression par le
+        # personnel, mais le superadmin doit pouvoir le supprimer - sinon
+        # toute suppression en cascade (unite, lecon, competence, eleve...)
+        # qui touche un LearningTrace est bloquee dans l'admin.
+        return request.user.is_superuser
 
 
 @admin.register(PrerequisiteReturn)

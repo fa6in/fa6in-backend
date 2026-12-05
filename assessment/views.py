@@ -150,6 +150,26 @@ def _evaluation_payload(group, result, outcome):
     }
 
 
+def _alternative_skill(student, from_skill, prerequisite=None):
+    """
+    Autre skill ouverte proposée à l'étudiant qui ne veut pas faire le
+    prérequis (ni la skill d'origine, ni le prérequis), ou None.
+    """
+    path = student_path.build_subject_path(student, student_path.subject_of_skill(from_skill))
+    excluded = {from_skill.id} | ({prerequisite.id} if prerequisite is not None else set())
+    found = student_path.first_open_skill(path, exclude_skill_ids=excluded)
+    if found is None:
+        return None
+    unit_entry, lesson_entry, skill_entry = found
+    return {
+        'id': skill_entry['skill'].id,
+        'code': skill_entry['skill'].code,
+        'name': skill_entry['skill'].name,
+        'unit_id': unit_entry['unit'].id,
+        'lesson_id': lesson_entry['lesson'].id,
+    }
+
+
 def _session_context(skill, progress):
     """
     Contexte d'une séance d'apprentissage (écran S4) : fil d'Ariane,
@@ -359,6 +379,9 @@ class SubmitAnswerView(APIView):
                 'attempts': progress.attempts,
                 'mastery': progress.mastery,
                 'reason': ret.reason,
+                # L'étudiant peut passer à une autre skill sans faire le prérequis.
+                'can_skip': True,
+                'alternative_skill': _alternative_skill(student, skill, ret.to_skill),
             }
 
         # Écran S7 : skill maîtrisée -> points gagnés + skill suivante débloquée.
@@ -472,6 +495,10 @@ class NextActionView(APIView):
                 },
                 'chunk': ChunkSerializer(rule, context={'request': request}).data if rule else None,
                 'message': "Renforçons cette compétence avant de continuer",
+                # L'étudiant peut passer à une autre skill sans faire le prérequis
+                # (POST /api/students/{id}/skip-prerequisite/).
+                'can_skip': True,
+                'alternative_skill': _alternative_skill(student, skill, new_skill),
                 'session': _session_context(new_skill, new_progress),
             })
 
@@ -490,6 +517,41 @@ class NextActionView(APIView):
                 'attempts': progress.attempts,
             },
             'session': _session_context(skill, progress),
+        })
+
+
+class SkipPrerequisiteView(APIView):
+    """
+    POST /api/students/{id}/skip-prerequisite/   {"skill": <skill_id>}
+
+    L'étudiant a été renvoyé au prérequis (tous les exercices faux) mais
+    choisit de passer à une autre skill sans le faire. Le retour est clos
+    ('skipped') ; `next_skill` propose une autre skill ouverte. Revenir plus
+    tard sur `skill` relance un nouveau cycle d'exercices.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, student_id):
+        student = get_object_or_404(User, pk=student_id)
+        _ensure_can_act_for_student(request, student)
+
+        skill_id = request.data.get('skill')
+        if not skill_id:
+            return Response({'skill': "Ce champ est requis."}, status=status.HTTP_400_BAD_REQUEST)
+        skill = get_object_or_404(Skill, pk=skill_id)
+
+        with transaction.atomic():
+            ret = decision.skip_prerequisite(student, skill)
+        if ret is None:
+            return Response(
+                {'detail': "Aucun retour au prérequis en cours pour cette skill.", 'code': 'no_active_return'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response({
+            'skipped': True,
+            'skipped_prerequisite': {'id': ret.to_skill.id, 'code': ret.to_skill.code, 'name': ret.to_skill.name},
+            'skill': {'id': skill.id, 'code': skill.code, 'name': skill.name},
+            'next_skill': _alternative_skill(student, skill, ret.to_skill),
         })
 
 

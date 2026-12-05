@@ -13,11 +13,13 @@ from .views import (
     StudentSkillMapView,
     StudentProgressSummaryView,
     StudentLearningTraceView,
+    SkipPrerequisiteView,
 )
 
 urlpatterns = [
     path('<int:student_id>/answer/', SubmitAnswerView.as_view(), name='student-submit-answer'),
     path('<int:student_id>/next-action/', NextActionView.as_view(), name='student-next-action'),
+    path('<int:student_id>/skip-prerequisite/', SkipPrerequisiteView.as_view(), name='student-skip-prerequisite'),
     path('<int:student_id>/home/', StudentHomeView.as_view(), name='student-home'),
     path('<int:student_id>/path/', StudentPathView.as_view(), name='student-path'),
     path('<int:student_id>/skill-map/', StudentSkillMapView.as_view(), name='student-skill-map'),

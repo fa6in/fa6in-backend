@@ -252,10 +252,11 @@ def iter_skills(path):
                 yield u, l, s
 
 
-def first_open_skill(path, exclude_skill_id=None):
+def first_open_skill(path, exclude_skill_id=None, exclude_skill_ids=()):
     """Première skill ouverte et non maîtrisée, dans l'ordre du parcours."""
+    excluded = set(exclude_skill_ids) | {exclude_skill_id}
     for u, l, s in iter_skills(path):
-        if s['status'] in ('available', 'in_progress') and s['skill'].id != exclude_skill_id:
+        if s['status'] in ('available', 'in_progress') and s['skill'].id not in excluded:
             return u, l, s
     return None
 

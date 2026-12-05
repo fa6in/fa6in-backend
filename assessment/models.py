@@ -473,6 +473,7 @@ class PrerequisiteReturn(models.Model):
         COMPLETED = 'completed', _('مكتملة')
         TEACHER_REVIEW = 'teacher_review', _('بانتظار مراجعة المعلم')
         REVIEWED = 'reviewed', _('تمت المراجعة')
+        SKIPPED = 'skipped', _('تجاوزها التلميذ')
 
     student = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE,

@@ -19,9 +19,15 @@ Règles appliquées :
   n'a lieu qu'après la séquence complète (section 7).
 - Un exercice n'est jamais reproposé pendant le cycle d'apprentissage
   de la skill (section 10).
-- Retour à une skill préalable seulement si les exercices de la skill
-  sont épuisés ET la maîtrise non atteinte, et si un prérequis lié à la
-  difficulté existe ; sinon le cas est enregistré pour l'enseignant (8).
+- Maîtrise non atteinte, quel que soit le type d'erreur : l'étudiant
+  retourne aux exercices (intervention puis nouveau groupe). Si les
+  exercices sont épuisés, un nouveau cycle commence et le cas est
+  enregistré pour l'enseignant (8).
+- Retour à une skill préalable quand TOUS les exercices du groupe sont
+  faux (0 %), quel que soit le type d'erreur, si un prérequis non
+  maîtrisé existe (sinon : retour aux exercices).
+- L'étudiant peut refuser ce retour et passer à une autre skill sans
+  faire le prérequis (skip_prerequisite).
 """
 
 from decimal import Decimal
@@ -256,12 +262,11 @@ def find_prerequisite(student, skill, dominant_error):
     """
     Retourne (skill_préalable, mastery_actuelle, raison) ; skill_préalable
     vaut None si aucune n'est adaptée (la raison explique pourquoi).
-    """
-    if dominant_error == ErrorCategory.CARELESS:
-        return None, None, "الخطأ الغالب ناتج عن عدم الانتباه، وهذا لا يعني الحاجة إلى مهارة سابقة."
-    if not dominant_error:
-        return None, None, "لم يُحدَّد نوع خطأ غالب يربط الصعوبة بمهارة سابقة."
 
+    Quel que soit le type d'erreur : on préfère un prérequis lié au type
+    d'erreur dominant (related_error_types), sinon n'importe quel prérequis
+    ouvert et non maîtrisé.
+    """
     prereqs = list(
         Prerequisite.objects.filter(skill=skill)
         .select_related('prerequisite__goal__lesson')
@@ -278,23 +283,22 @@ def find_prerequisite(student, skill, dominant_error):
     }
     candidates = []
     for p in prereqs:
-        related = [engine.normalize_category(t) for t in (p.related_error_types or [])]
-        related = [t for t in related if t] or [ErrorCategory.CONCEPT, ErrorCategory.PROCEDURE]
-        if dominant_error not in related:
-            continue
         if not skill_is_open(student, p.prerequisite, week):
             continue
         pre_progress = progress_by_skill.get(p.prerequisite_id)
         if pre_progress and pre_progress.status == MASTERED:
             continue
-        candidates.append((pre_progress.mastery if pre_progress else 0, p.prerequisite))
+        related = [engine.normalize_category(t) for t in (p.related_error_types or [])]
+        related = [t for t in related if t]
+        unrelated = bool(related) and dominant_error not in related
+        candidates.append((unrelated, pre_progress.mastery if pre_progress else 0, p.prerequisite))
 
     if not candidates:
-        return None, None, "لا توجد مهارة سابقة غير متقنة مرتبطة بالصعوبة التي ظهرت."
-    mastery, prerequisite = min(candidates, key=lambda c: c[0])
+        return None, None, "لا توجد مهارة سابقة غير متقنة مرتبطة بهذه المهارة."
+    _unrelated, mastery, prerequisite = min(candidates, key=lambda c: (c[0], c[1]))
     return prerequisite, mastery, (
-        f"استُنفدت تمارين المهارة دون بلوغ الإتقان، والخطأ الغالب "
-        f"({dominant_error}) مرتبط بالمهارة السابقة {prerequisite.code}."
+        f"كانت جميع إجابات مجموعة التمارين خاطئة، لذا يجب مراجعة "
+        f"المهارة السابقة {prerequisite.code} أولاً."
     )
 
 
@@ -317,37 +321,74 @@ def _complete_return(ret, prerequisite_mastery=None):
         start_new_cycle(from_progress)
 
 
-def _handle_exhaustion(progress, group, mastery, dominant_error):
+EXHAUSTION_REASON = (
+    "استُنفدت تمارين المهارة دون بلوغ الإتقان؛ يعود التلميذ إلى التمارين في دورة جديدة."
+)
+
+
+def _return_to_prerequisite(progress, group, mastery, dominant_error):
     """
-    Exercices épuisés sans maîtrise : retour à une skill préalable adaptée,
-    sinon enregistrement du cas pour l'enseignant et nouveau cycle.
-    Retourne (decision, PrerequisiteReturn).
+    Tous les exercices du groupe sont faux : retour vers une skill préalable
+    non maîtrisée, quel que soit le type d'erreur. Retourne le
+    PrerequisiteReturn créé, ou None s'il n'existe aucun prérequis adapté
+    (l'étudiant retourne alors aux exercices).
     """
     prerequisite, pre_mastery, reason = find_prerequisite(progress.student, progress.skill, dominant_error)
     if prerequisite is None:
-        # Un seul cas ouvert par (étudiant, skill) : on le met à jour.
-        open_case = PrerequisiteReturn.objects.filter(
-            student=progress.student, from_skill=progress.skill,
-            status=PrerequisiteReturn.Status.TEACHER_REVIEW,
-        ).first()
-        if open_case is not None:
-            open_case.reason = reason
-            open_case.exercise_group = group
-            open_case.dominant_error_type = dominant_error or ''
-            open_case.skill_mastery_before = mastery
-            open_case.save(update_fields=['reason', 'exercise_group', 'dominant_error_type', 'skill_mastery_before'])
-            start_new_cycle(progress)
-            return Decision.TEACHER_REVIEW, open_case
-    ret = PrerequisiteReturn.objects.create(
+        return None
+    return PrerequisiteReturn.objects.create(
         student=progress.student, from_skill=progress.skill, to_skill=prerequisite,
         exercise_group=group, dominant_error_type=dominant_error or '',
-        status=PrerequisiteReturn.Status.ACTIVE if prerequisite else PrerequisiteReturn.Status.TEACHER_REVIEW,
+        status=PrerequisiteReturn.Status.ACTIVE,
         reason=reason, skill_mastery_before=mastery, prerequisite_mastery_before=pre_mastery,
     )
-    if prerequisite is not None:
-        return Decision.PREREQUISITE_RETURN, ret
+
+
+def _handle_exhaustion(progress, group, mastery, dominant_error):
+    """
+    Exercices épuisés sans maîtrise (quel que soit le type d'erreur) :
+    l'étudiant retourne aux exercices dans un nouveau cycle et le cas est
+    enregistré pour l'enseignant. Retourne (decision, PrerequisiteReturn).
+    """
+    # Un seul cas ouvert par (étudiant, skill) : on le met à jour.
+    case = PrerequisiteReturn.objects.filter(
+        student=progress.student, from_skill=progress.skill,
+        status=PrerequisiteReturn.Status.TEACHER_REVIEW,
+    ).first()
+    if case is not None:
+        case.reason = EXHAUSTION_REASON
+        case.exercise_group = group
+        case.dominant_error_type = dominant_error or ''
+        case.skill_mastery_before = mastery
+        case.save(update_fields=['reason', 'exercise_group', 'dominant_error_type', 'skill_mastery_before'])
+    else:
+        case = PrerequisiteReturn.objects.create(
+            student=progress.student, from_skill=progress.skill, to_skill=None,
+            exercise_group=group, dominant_error_type=dominant_error or '',
+            status=PrerequisiteReturn.Status.TEACHER_REVIEW,
+            reason=EXHAUSTION_REASON, skill_mastery_before=mastery,
+        )
     start_new_cycle(progress)
-    return Decision.TEACHER_REVIEW, ret
+    return Decision.TEACHER_REVIEW, case
+
+
+def skip_prerequisite(student, skill):
+    """
+    L'étudiant refuse le retour au prérequis et passe à une autre skill.
+    Le retour actif est marqué 'skipped' ; à son retour sur `skill`, un
+    nouveau cycle d'exercices commence. Retourne le PrerequisiteReturn
+    clos, ou None s'il n'y avait pas de retour actif.
+    """
+    ret = active_return(student, skill)
+    if ret is None:
+        return None
+    ret.status = PrerequisiteReturn.Status.SKIPPED
+    ret.resolved_at = timezone.now()
+    ret.save(update_fields=['status', 'resolved_at'])
+    progress = StudentProgress.objects.filter(student=student, skill=skill).first()
+    if progress is not None:
+        start_new_cycle(progress)
+    return ret
 
 
 # ---------------------------------------------------------------------------
@@ -383,8 +424,15 @@ def evaluate_and_decide(progress, group):
         else:
             decision = Decision.VERIFY_STREAK
     else:
+        # Pas maîtrisé, quel que soit le type d'erreur : retour aux exercices.
         decision = Decision.INTERVENTION
-        if not available_exercises(progress.skill, progress, exclude=group.exercise_ids):
+        if result.total_attempts and result.correct_answers == 0:
+            # Tous les exercices du groupe sont faux : retour au prérequis.
+            ret = _return_to_prerequisite(progress, group, result.mastery, result.dominant_error_type)
+            if ret is not None:
+                decision = Decision.PREREQUISITE_RETURN
+        if decision == Decision.INTERVENTION \
+                and not available_exercises(progress.skill, progress, exclude=group.exercise_ids):
             decision, ret = _handle_exhaustion(progress, group, result.mastery, result.dominant_error_type)
 
     # Mise à jour du groupe.
@@ -518,9 +566,7 @@ def next_step(student, skill):
             # Exercices épuisés hors groupe (ex. après une intervention).
             last = last_evaluated_group(student, skill)
             if progress.status != MASTERED and last is not None and last.mastery_level != MasteryLevel.HIGH:
-                decision, ret = _handle_exhaustion(progress, None, last.mastery, last.dominant_error_type)
-                if decision == Decision.PREREQUISITE_RETURN:
-                    return {'action': 'redirect', 'return': ret, 'progress': progress}
+                _handle_exhaustion(progress, None, last.mastery, last.dominant_error_type)
             else:
                 start_new_cycle(progress)
             group = _new_group(progress, settings)
