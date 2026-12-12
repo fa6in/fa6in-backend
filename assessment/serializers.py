@@ -33,11 +33,13 @@ class StudentProgressSerializer(serializers.ModelSerializer):
             'attempts', 'correct_count', 'mastery', 'consecutive_correct',
             'last_error_type', 'status', 'rule_seen', 'example_seen',
             'started_at', 'mastered_at', 'last_activity',
+            'teacher_confirmed_by', 'teacher_confirmed_at', 'teacher_confirmation_note',
         ]
         read_only_fields = [
             'attempts', 'correct_count', 'mastery', 'consecutive_correct',
             'last_error_type', 'status', 'rule_seen', 'example_seen',
             'started_at', 'mastered_at', 'last_activity',
+            'teacher_confirmed_by', 'teacher_confirmed_at', 'teacher_confirmation_note',
         ]
 
 

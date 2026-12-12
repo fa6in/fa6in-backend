@@ -4,6 +4,7 @@ users/views.py
 
 from rest_framework import viewsets, permissions, status, generics
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -12,8 +13,10 @@ from django.contrib.auth import authenticate
 
 import logging
 
-from .models import User, Wilaya, StudentProfile, TeacherProfile, PasswordResetCode
+from .models import Classroom, User, Wilaya, StudentProfile, TeacherProfile, PasswordResetCode
 from .serializers import (
+    ClassroomSerializer,
+    ClassroomStudentsSerializer,
     UserSerializer,
     UserRegistrationSerializer,
     AdminUserCreateSerializer,
@@ -388,3 +391,76 @@ class LogoutView(APIView):
         except TokenError:
             return Response({'detail': "Token invalide ou déjà expiré."}, status=status.HTTP_400_BAD_REQUEST)
         return Response({'detail': "Déconnexion réussie."}, status=status.HTTP_205_RESET_CONTENT)
+
+
+class IsTeacherOrAdminUser(permissions.BasePermission):
+    """Enseignants et administrateurs."""
+
+    def has_permission(self, request, view):
+        return bool(
+            request.user and request.user.is_authenticated
+            and request.user.role in (User.Role.TEACHER, User.Role.ADMIN, User.Role.REGIONAL_ADMIN)
+        )
+
+
+class ClassroomViewSet(viewsets.ModelViewSet):
+    """
+    /api/auth/classrooms/
+
+    - Enseignant : voit uniquement ses classes ; peut ajouter / retirer des
+      élèves de ses classes (add_students / remove_students).
+    - Administrateur : création, modification, suppression de toutes les classes.
+    - GET /classrooms/{id}/students/ : élèves de la classe avec leur progression.
+    """
+    serializer_class = ClassroomSerializer
+    permission_classes = [IsTeacherOrAdminUser]
+    filterset_fields = ['level', 'school', 'wilaya', 'is_active']
+    search_fields = ['name', 'school']
+
+    def get_queryset(self):
+        qs = Classroom.objects.select_related('level', 'wilaya').prefetch_related('teachers', 'students')
+        if self.request.user.role == User.Role.TEACHER:
+            qs = qs.filter(teachers=self.request.user)
+        return qs
+
+    ADMIN_ONLY_ACTIONS = ('create', 'update', 'partial_update', 'destroy')
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        # Vérifié avant toute validation : un enseignant reçoit 403, jamais 400.
+        if self.action in self.ADMIN_ONLY_ACTIONS \
+                and request.user.role not in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN):
+            raise PermissionDenied("Seuls les administrateurs peuvent créer, modifier ou supprimer une classe.")
+
+    def _change_students(self, request, add):
+        classroom = self.get_object()  # un enseignant n'atteint que ses classes
+        body = ClassroomStudentsSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        students = body.validated_data['students']
+        if add:
+            classroom.students.add(*students)
+        else:
+            classroom.students.remove(*students)
+        return Response(ClassroomSerializer(classroom).data)
+
+    @action(detail=True, methods=['post'], url_path='add-students')
+    def add_students(self, request, pk=None):
+        return self._change_students(request, add=True)
+
+    @action(detail=True, methods=['post'], url_path='remove-students')
+    def remove_students(self, request, pk=None):
+        return self._change_students(request, add=False)
+
+    @action(detail=True, methods=['get'])
+    def students(self, request, pk=None):
+        """Élèves de la classe : skills commencées / maîtrisées, mastery moyen, suivi."""
+        from analytics.views import students_progress_rows  # évite un import circulaire
+        from analytics.serializers import ClassDashboardRowSerializer
+
+        classroom = self.get_object()
+        rows = students_progress_rows(students=classroom.students.all())
+        return Response({
+            'classroom': {'id': classroom.id, 'name': classroom.name, 'level': classroom.level_id,
+                          'level_name': classroom.level.name, 'school': classroom.school},
+            'students': ClassDashboardRowSerializer(rows, many=True).data,
+        })

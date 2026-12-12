@@ -2,6 +2,7 @@
 
 from django.urls import path
 from .views import (
+    ClassroomViewSet,
     UserViewSet,
     WilayaViewSet,
     StudentProfileViewSet,
@@ -75,6 +76,18 @@ urlpatterns = [
     path('admin/students/<int:pk>/', AdminStudentDetailView.as_view(), name='admin-student-detail'),
     path('admin/teachers/', AdminTeacherListView.as_view(), name='admin-teacher-list'),
     path('admin/teachers/<int:pk>/', AdminTeacherDetailView.as_view(), name='admin-teacher-detail'),
+
+    # Classes (sections) : un enseignant ne voit que ses classes et leurs élèves
+    path('classrooms/', ClassroomViewSet.as_view({'get': 'list', 'post': 'create'}), name='classroom-list'),
+    path('classrooms/<int:pk>/', ClassroomViewSet.as_view({
+        'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy',
+    }), name='classroom-detail'),
+    path('classrooms/<int:pk>/students/', ClassroomViewSet.as_view({'get': 'students'}),
+         name='classroom-students'),
+    path('classrooms/<int:pk>/add-students/', ClassroomViewSet.as_view({'post': 'add_students'}),
+         name='classroom-add-students'),
+    path('classrooms/<int:pk>/remove-students/', ClassroomViewSet.as_view({'post': 'remove_students'}),
+         name='classroom-remove-students'),
 
     # Teacher Profiles
     path('teacher-profiles/', TeacherProfileViewSet.as_view({

@@ -6,7 +6,7 @@ from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
 from curriculum.models import Level
-from .models import User, Wilaya, StudentProfile, TeacherProfile
+from .models import Classroom, User, Wilaya, StudentProfile, TeacherProfile
 
 
 class WilayaSerializer(serializers.ModelSerializer):
@@ -168,3 +168,33 @@ class ResetPasswordSerializer(serializers.Serializer):
                 {'new_password_confirm': 'Les mots de passe ne correspondent pas.'}
             )
         return attrs
+
+
+class ClassroomSerializer(serializers.ModelSerializer):
+    level_name = serializers.CharField(source='level.name', read_only=True)
+    wilaya_name = serializers.CharField(source='wilaya.name', read_only=True, default=None)
+    teachers = serializers.PrimaryKeyRelatedField(
+        many=True, required=False, queryset=User.objects.filter(role=User.Role.TEACHER),
+    )
+    students = serializers.PrimaryKeyRelatedField(
+        many=True, required=False, queryset=User.objects.filter(role=User.Role.STUDENT),
+    )
+    students_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Classroom
+        fields = [
+            'id', 'name', 'level', 'level_name', 'school', 'wilaya', 'wilaya_name',
+            'teachers', 'students', 'students_count', 'is_active', 'created_at',
+        ]
+        read_only_fields = ['created_at']
+
+    def get_students_count(self, obj):
+        return obj.students.count()
+
+
+class ClassroomStudentsSerializer(serializers.Serializer):
+    """Corps de add_students / remove_students : {"students": [ids]}."""
+    students = serializers.PrimaryKeyRelatedField(
+        many=True, queryset=User.objects.filter(role=User.Role.STUDENT),
+    )

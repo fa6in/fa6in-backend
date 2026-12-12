@@ -5,7 +5,7 @@ users/admin.py
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 
-from .models import User, Wilaya, StudentProfile, TeacherProfile
+from .models import Classroom, User, Wilaya, StudentProfile, TeacherProfile
 
 
 @admin.register(Wilaya)
@@ -80,3 +80,11 @@ class TeacherProfileAdmin(admin.ModelAdmin):
     list_display = ('user', 'qualification', 'years_of_experience')
     search_fields = ('user__username', 'user__first_name', 'user__last_name', 'subjects')
     autocomplete_fields = ('user',)
+
+
+@admin.register(Classroom)
+class ClassroomAdmin(admin.ModelAdmin):
+    list_display = ('name', 'level', 'school', 'wilaya', 'is_active')
+    list_filter = ('level', 'wilaya', 'is_active')
+    search_fields = ('name', 'school')
+    filter_horizontal = ('teachers', 'students')

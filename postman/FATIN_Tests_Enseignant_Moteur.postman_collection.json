@@ -1,0 +1,665 @@
+{
+  "info": {
+    "name": "FATIN – Tests enseignant & moteur (déc. 2026)",
+    "description": "Base de test : lancer `python scripts/manual_test/seed.py` puis `python manage.py runserver --settings=scripts.manual_test.settings_test`. Mot de passe des comptes : Test1234!. Pour répondre juste/faux à un exercice, copier chunk.id de next-action dans {{chunk_id}} et mettre la bonne réponse (admin Django) ou une fausse.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "student1_id",
+      "value": "13"
+    },
+    {
+      "key": "student2_id",
+      "value": "14"
+    },
+    {
+      "key": "classroom_id",
+      "value": "3"
+    },
+    {
+      "key": "skill_a",
+      "value": "213"
+    },
+    {
+      "key": "skill_b",
+      "value": "202"
+    },
+    {
+      "key": "skill_c",
+      "value": "201"
+    },
+    {
+      "key": "skill_d",
+      "value": "215"
+    },
+    {
+      "key": "chunk_id",
+      "value": ""
+    },
+    {
+      "key": "answer",
+      "value": "__reponse_fausse__"
+    },
+    {
+      "key": "student1_token",
+      "value": ""
+    },
+    {
+      "key": "student2_token",
+      "value": ""
+    },
+    {
+      "key": "teacher_token",
+      "value": ""
+    },
+    {
+      "key": "other_teacher_token",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Connexion",
+      "item": [
+        {
+          "name": "Élève 1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('student1_token', pm.response.json().access);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/login/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"eleve_test1\", \"password\": \"Test1234!\"}"
+            }
+          }
+        },
+        {
+          "name": "Élève 2",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('student2_token', pm.response.json().access);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/login/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"eleve_test2\", \"password\": \"Test1234!\"}"
+            }
+          }
+        },
+        {
+          "name": "Enseignant de la classe (prof_test)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('teacher_token', pm.response.json().access);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/login/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"prof_test\", \"password\": \"Test1234!\"}"
+            }
+          }
+        },
+        {
+          "name": "Autre enseignant (prof_autre)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('other_teacher_token', pm.response.json().access);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/login/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\": \"prof_autre\", \"password\": \"Test1234!\"}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Moteur – élève 1, skill A (tout faux → prérequis, puis passer)",
+      "item": [
+        {
+          "name": "next-action skill A (répéter : règle, exemple, puis exercices)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{student1_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/students/{{student1_id}}/next-action/?skill={{skill_a}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json();",
+                  "if (d.chunk) pm.collectionVariables.set('chunk_id', d.chunk.id);",
+                  "console.log(d.action, d.mode, d.chunk && d.chunk.chunk_type, 'can_skip=', d.can_skip, d.alternative_skill);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "answer (réponse fausse) – répéter 5 fois avec next-action",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{student1_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/students/{{student1_id}}/answer/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"chunk_id\": \"{{chunk_id}}\",\n  \"answer\": \"{{answer}}\",\n  \"time_taken\": 30\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json();",
+                  "console.log('is_correct', d.is_correct, 'decision', d.decision, 'redirect', JSON.stringify(d.redirect));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "passer le prérequis",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{student1_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/students/{{student1_id}}/skip-prerequisite/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"skill\": \"{{skill_a}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "console.log('next_skill', JSON.stringify(pm.response.json().next_skill));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Enseignant (prof_test)",
+      "item": [
+        {
+          "name": "Mes classes",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/classrooms/"
+          }
+        },
+        {
+          "name": "Élèves de la classe",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/classrooms/{{classroom_id}}/students/"
+          }
+        },
+        {
+          "name": "Liste filtrée par classe (dashboard)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/teacher-dashboard/students-progress/?classroom={{classroom_id}}"
+          }
+        },
+        {
+          "name": "Fiche skills de l'élève 1",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/students/{{student1_id}}/skills/"
+          }
+        },
+        {
+          "name": "Fiche skills – seulement maîtrisées",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/students/{{student1_id}}/skills/?status=mastered"
+          }
+        },
+        {
+          "name": "Confirmer la maîtrise de C",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/students/{{student1_id}}/skills/{{skill_c}}/confirm-mastery/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"note\": \"vérifié en classe\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Confirmer A (non maîtrisée → 400 not_mastered)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/students/{{student1_id}}/skills/{{skill_a}}/confirm-mastery/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"note\": \"\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ajouter un élève à la classe",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/classrooms/{{classroom_id}}/add-students/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"students\": [\n    \"{{student2_id}}\"\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "Créer une classe (→ 403 pour un enseignant)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/classrooms/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"X\",\n  \"level\": 1\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Autre enseignant (prof_autre) → accès refusé",
+      "item": [
+        {
+          "name": "Mes classes (→ liste vide)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{other_teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/auth/classrooms/"
+          }
+        },
+        {
+          "name": "Fiche skills de l'élève 1 (→ 403)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{other_teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/students/{{student1_id}}/skills/"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Confirmer (→ 403)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{other_teacher_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{base_url}}/api/analytics/students/{{student1_id}}/skills/{{skill_c}}/confirm-mastery/",
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

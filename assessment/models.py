@@ -119,6 +119,14 @@ class StudentProgress(models.Model):
     status = models.CharField(_('الحالة'), max_length=20, choices=Status.choices, default=Status.NOT_STARTED)
     started_at = models.DateTimeField(_('تاريخ البدء'), null=True, blank=True)
     mastered_at = models.DateTimeField(_('تاريخ الإتقان'), null=True, blank=True)
+    # Confirmation par l'enseignant d'une maîtrise déclarée par le moteur
+    # (elle ne change jamais le statut : seulement une validation).
+    teacher_confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+', verbose_name=_('أكده المعلم'),
+    )
+    teacher_confirmed_at = models.DateTimeField(_('تاريخ تأكيد المعلم'), null=True, blank=True)
+    teacher_confirmation_note = models.TextField(_('ملاحظة المعلم'), blank=True, default='')
     last_activity = models.DateTimeField(_('آخر نشاط'), auto_now=True)
 
     class Meta:

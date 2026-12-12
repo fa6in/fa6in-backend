@@ -247,3 +247,59 @@ class TeacherProfile(models.Model):
     def save(self, *args, **kwargs):
         self.full_clean(exclude=None, validate_unique=False)
         super().save(*args, **kwargs)
+
+
+class Classroom(models.Model):
+    """
+    Classe (section) : un groupe d'élèves d'un même niveau, suivi par un ou
+    plusieurs enseignants. Un enseignant ne voit et ne suit que les élèves
+    de ses classes (voir students_of_teacher / can_follow_student).
+    """
+    name = models.CharField(_('اسم القسم'), max_length=100, db_comment="Ex: '1M-A'")
+    level = models.ForeignKey(
+        'curriculum.Level', on_delete=models.PROTECT,
+        verbose_name=_('الصف الدراسي'), related_name='classrooms',
+    )
+    school = models.CharField(_('المدرسة'), max_length=200, blank=True)
+    wilaya = models.ForeignKey(
+        Wilaya, on_delete=models.SET_NULL, null=True, blank=True,
+        verbose_name=_('الولاية'), related_name='classrooms',
+    )
+    teachers = models.ManyToManyField(
+        User, blank=True, related_name='teaching_classrooms',
+        limit_choices_to={'role': User.Role.TEACHER}, verbose_name=_('المعلمون'),
+    )
+    students = models.ManyToManyField(
+        User, blank=True, related_name='classrooms',
+        limit_choices_to={'role': User.Role.STUDENT}, verbose_name=_('التلاميذ'),
+    )
+    is_active = models.BooleanField(_('نشط'), default=True)
+    created_at = models.DateTimeField(_('تاريخ الإنشاء'), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _('قسم')
+        verbose_name_plural = _('الأقسام')
+        ordering = ['level__order_index', 'school', 'name']
+
+    def __str__(self):
+        return f"{self.name} - {self.school}" if self.school else self.name
+
+
+def students_of_teacher(teacher):
+    """Élèves des classes actives d'un enseignant."""
+    return User.objects.filter(
+        role=User.Role.STUDENT,
+        classrooms__teachers=teacher, classrooms__is_active=True,
+    ).distinct()
+
+
+def can_follow_student(user, student):
+    """
+    Vrai si `user` peut consulter / confirmer le suivi de `student` :
+    administrateurs (tous), enseignant (élèves de ses classes), l'élève lui-même.
+    """
+    if user.role in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN):
+        return True
+    if user.role == User.Role.TEACHER:
+        return students_of_teacher(user).filter(pk=student.pk).exists()
+    return user.pk == student.pk

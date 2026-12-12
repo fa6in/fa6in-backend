@@ -513,6 +513,70 @@ class FatinFlowTestCase(APITestCase):
         self.assertEqual(summary['attempts'], 3)
         self.assertEqual(sum(summary['errors_by_category'].values()), 3)
 
+    def test_teacher_follows_only_students_of_own_classroom_and_confirms_mastery(self):
+        from users.models import Classroom
+        other_teacher = make_user('salem', User.Role.TEACHER)
+        other_student = make_user('fatima', User.Role.STUDENT)
+        classroom = Classroom.objects.create(name='1M-A', level=self.level, school='مدرسة النور')
+        classroom.teachers.add(self.teacher)
+        classroom.students.add(self.student)
+        self.master(self.s_concept)
+
+        # Liste des classes et des élèves de la classe.
+        self.client.force_authenticate(self.teacher)
+        rows = self.client.get(reverse('classroom-list')).data
+        rows = rows['results'] if isinstance(rows, dict) else rows
+        self.assertEqual([r['id'] for r in rows], [classroom.id])
+        data = self.client.get(reverse('classroom-students', kwargs={'pk': classroom.id})).data
+        self.assertEqual([r['student_id'] for r in data['students']], [self.student.id])
+        rows = self.client.get(reverse('teacher-dashboard-students-progress'), {'classroom': classroom.id}).data
+        self.assertEqual([r['student_id'] for r in rows], [self.student.id])
+
+        # L'enseignant ajoute un élève, mais ne crée pas de classe.
+        resp = self.client.post(reverse('classroom-add-students', kwargs={'pk': classroom.id}),
+                                {'students': [other_student.id]}, format='json')
+        self.assertEqual(resp.data['students_count'], 2)
+        resp = self.client.post(reverse('classroom-list'), {'name': 'X', 'level': self.level.id}, format='json')
+        self.assertEqual(resp.status_code, 403)
+
+        # Fiche skills de l'élève.
+        detail_url = reverse('student-skills-detail', kwargs={'student_id': self.student.id})
+        data = self.client.get(detail_url).data
+        self.assertEqual(data['student']['classrooms'][0]['name'], '1M-A')
+        self.assertEqual(data['summary']['skills_total'], 5)
+        self.assertEqual(data['summary']['mastered'], 1)
+        skills = [sk for u in data['subjects'][0]['units'] for l in u['lessons'] for sk in l['skills']]
+        concept = next(sk for sk in skills if sk['id'] == self.s_concept.id)
+        self.assertEqual((concept['status'], concept['mastery_level']), ('mastered', 'high'))
+        self.assertTrue(concept['teacher_confirmation']['can_confirm'])
+
+        # Confirmation : seulement une skill déjà maîtrisée, une seule fois.
+        def confirm(skill):
+            return self.client.post(
+                reverse('student-skill-confirm-mastery', kwargs={'student_id': self.student.id, 'skill_id': skill.id}),
+                {'note': 'تحقق شفهي'}, format='json')
+        self.assertEqual(confirm(self.s_repr).data['code'], 'not_mastered')
+        resp = confirm(self.s_concept)
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data['teacher_confirmation']['confirmed_by']['id'], self.teacher.id)
+        self.assertEqual(confirm(self.s_concept).data['code'], 'already_confirmed')
+        concept = next(
+            sk for u in self.client.get(detail_url, {'status': 'mastered'}).data['subjects'][0]['units']
+            for l in u['lessons'] for sk in l['skills'] if sk['id'] == self.s_concept.id
+        )
+        self.assertTrue(concept['teacher_confirmation']['confirmed'])
+        self.assertEqual(concept['teacher_confirmation']['note'], 'تحقق شفهي')
+        self.assertEqual(StudentProgress.objects.get(student=self.student, skill=self.s_concept).status, 'mastered')
+
+        # Un autre enseignant n'a accès ni à la classe ni à l'élève.
+        self.client.force_authenticate(other_teacher)
+        rows = self.client.get(reverse('classroom-list')).data
+        rows = rows['results'] if isinstance(rows, dict) else rows
+        self.assertEqual(rows, [])
+        self.assertEqual(self.client.get(detail_url).status_code, 403)
+        self.assertEqual(confirm(self.s_concept).status_code, 403)
+        self.assertEqual(self.client.get(reverse('classroom-students', kwargs={'pk': classroom.id})).status_code, 404)
+
     def test_admin_attention_and_wilaya_reports(self):
         admin = make_user('boss', User.Role.ADMIN)
         self.client.force_authenticate(admin)

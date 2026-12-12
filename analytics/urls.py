@@ -6,6 +6,8 @@ from django.urls import path
 
 from .views import (
     ClassDashboardView,
+    ConfirmSkillMasteryView,
+    StudentSkillsDetailView,
     StudentErrorAnalysisView,
     ReportsAttentionView,
     ReportsByWilayaView,
@@ -19,6 +21,9 @@ from .views import (
 
 urlpatterns = [
     path('class-dashboard/', ClassDashboardView.as_view(), name='class-dashboard'),
+    path('students/<int:student_id>/skills/', StudentSkillsDetailView.as_view(), name='student-skills-detail'),
+    path('students/<int:student_id>/skills/<int:skill_id>/confirm-mastery/', ConfirmSkillMasteryView.as_view(),
+         name='student-skill-confirm-mastery'),
     path('students/<int:student_id>/error-analysis/', StudentErrorAnalysisView.as_view(), name='student-error-analysis'),
 
     # Reports (admin)
