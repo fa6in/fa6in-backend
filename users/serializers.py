@@ -28,9 +28,15 @@ class StudentProfileSerializer(serializers.ModelSerializer):
 
 
 class TeacherProfileSerializer(serializers.ModelSerializer):
+    levels = serializers.PrimaryKeyRelatedField(queryset=Level.objects.all(), many=True, required=False)
+    levels_detail = serializers.SerializerMethodField()
+
     class Meta:
         model = TeacherProfile
-        fields = ['id', 'user', 'qualification', 'subjects', 'years_of_experience']
+        fields = ['id', 'user', 'qualification', 'subjects', 'years_of_experience', 'levels', 'levels_detail']
+
+    def get_levels_detail(self, obj):
+        return [{'id': level.id, 'name': level.name} for level in obj.levels.all()]
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -56,10 +62,23 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class AdminUserUpdateSerializer(UserSerializer):
-    """Mise à jour d'un compte par un administrateur (rôle, activation)."""
+    """Mise à jour d'un compte par un administrateur (rôle, activation, niveaux enseignés)."""
+    levels = serializers.PrimaryKeyRelatedField(
+        queryset=Level.objects.all(), many=True, write_only=True, required=False,
+        help_text="Niveaux enseignés (TeacherProfile.levels), pour un enseignant.",
+    )
 
     class Meta(UserSerializer.Meta):
+        fields = UserSerializer.Meta.fields + ['levels']
         read_only_fields = ['id', 'date_joined', 'last_login']
+
+    def update(self, instance, validated_data):
+        levels = validated_data.pop('levels', None)
+        user = super().update(instance, validated_data)
+        if levels is not None and user.role == User.Role.TEACHER:
+            profile, _created = TeacherProfile.objects.get_or_create(user=user)
+            profile.levels.set(levels)
+        return user
 
     def validate_role(self, value):
         request = self.context.get('request')
@@ -79,6 +98,10 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         queryset=Level.objects.all(), write_only=True, required=False, allow_null=True,
         help_text="Année scolaire de l'étudiant (StudentProfile.level).",
     )
+    levels = serializers.PrimaryKeyRelatedField(
+        queryset=Level.objects.all(), many=True, write_only=True, required=False,
+        help_text="Niveaux enseignés (TeacherProfile.levels), un ou plusieurs.",
+    )
 
     # L'inscription publique ne peut créer que des étudiants et enseignants ;
     # les comptes d'administration sont créés par un admin (UserViewSet).
@@ -89,7 +112,7 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'username', 'email', 'password', 'password_confirm',
             'first_name', 'last_name', 'role', 'wilaya', 'phone_number',
-            'date_of_birth', 'school', 'level',
+            'date_of_birth', 'school', 'level', 'levels',
         ]
 
     def validate_role(self, value):
@@ -107,6 +130,7 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         password = validated_data.pop('password')
         level = validated_data.pop('level', None)
+        levels = validated_data.pop('levels', [])
         user = User(**validated_data)
         user.set_password(password)
         user.save()
@@ -114,7 +138,8 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         if user.role == User.Role.STUDENT:
             StudentProfile.objects.create(user=user, level=level)
         elif user.role == User.Role.TEACHER:
-            TeacherProfile.objects.create(user=user)
+            profile, _created = TeacherProfile.objects.get_or_create(user=user)
+            profile.levels.set(levels)
 
         return user
 

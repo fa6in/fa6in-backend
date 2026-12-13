@@ -29,6 +29,7 @@ class TeacherProfileInline(admin.StackedInline):
     fk_name = 'user'
     extra = 0
     verbose_name_plural = 'ملف المعلم'
+    filter_horizontal = ('levels',)
 
 
 @admin.register(User)
@@ -77,9 +78,18 @@ class StudentProfileAdmin(admin.ModelAdmin):
 
 @admin.register(TeacherProfile)
 class TeacherProfileAdmin(admin.ModelAdmin):
-    list_display = ('user', 'qualification', 'years_of_experience')
+    list_display = ('user', 'levels_list', 'qualification', 'years_of_experience')
+    list_filter = ('levels',)
     search_fields = ('user__username', 'user__first_name', 'user__last_name', 'subjects')
     autocomplete_fields = ('user',)
+    filter_horizontal = ('levels',)
+
+    @admin.display(description='المستويات')
+    def levels_list(self, obj):
+        return '، '.join(level.name for level in obj.levels.all()) or '—'
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related('levels')
 
 
 @admin.register(Classroom)

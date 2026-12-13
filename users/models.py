@@ -229,6 +229,13 @@ class TeacherProfile(models.Model):
     qualification = models.CharField(_('المؤهل العلمي'), max_length=200, blank=True)
     subjects = models.CharField(_('المواد الدراسية'), max_length=500, blank=True)
     years_of_experience = models.IntegerField(_('سنوات الخبرة'), default=0)
+    levels = models.ManyToManyField(
+        'curriculum.Level',
+        blank=True,
+        verbose_name=_('المستويات التي يدرّسها'),
+        related_name='teacher_profiles',
+        help_text=_('يمكن للمعلم أن يدرّس مستوى واحداً أو عدة مستويات (وقسماً أو عدة أقسام).'),
+    )
 
     class Meta:
         verbose_name = _('ملف المعلم')
