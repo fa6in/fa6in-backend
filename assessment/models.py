@@ -119,14 +119,6 @@ class StudentProgress(models.Model):
     status = models.CharField(_('الحالة'), max_length=20, choices=Status.choices, default=Status.NOT_STARTED)
     started_at = models.DateTimeField(_('تاريخ البدء'), null=True, blank=True)
     mastered_at = models.DateTimeField(_('تاريخ الإتقان'), null=True, blank=True)
-    # Confirmation par l'enseignant d'une maîtrise déclarée par le moteur
-    # (elle ne change jamais le statut : seulement une validation).
-    teacher_confirmed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='+', verbose_name=_('أكده المعلم'),
-    )
-    teacher_confirmed_at = models.DateTimeField(_('تاريخ تأكيد المعلم'), null=True, blank=True)
-    teacher_confirmation_note = models.TextField(_('ملاحظة المعلم'), blank=True, default='')
     last_activity = models.DateTimeField(_('آخر نشاط'), auto_now=True)
 
     class Meta:
@@ -301,6 +293,14 @@ class EngineSettings(models.Model):
     group_size = models.PositiveSmallIntegerField(
         _('عدد التمارين في المجموعة'), default=5,
         help_text=_("Nombre d'exercices d'un groupe d'évaluation (>= min_attempts)"),
+    )
+    # Spécification « دور المعلم » (6.6)
+    max_prereq_depth = models.PositiveSmallIntegerField(
+        _('أقصى عدد خطوات الرجوع المتسلسل'), default=2,
+        help_text=_("MAX_PREREQ_DEPTH : au-delà, pas de nouveau retour et alerte PREREQ_CHAIN"),
+    )
+    reject_reason_min_chars = models.PositiveSmallIntegerField(
+        _('أقل طول لسبب الرفض'), default=10, help_text=_('REJECT_REASON_MIN_CHARS'),
     )
     updated_at = models.DateTimeField(_('تاريخ التحديث'), auto_now=True)
 
@@ -529,3 +529,87 @@ class PrerequisiteReturn(models.Model):
     def __str__(self):
         target = self.to_skill.code if self.to_skill else '—'
         return f"{self.student} : {self.from_skill.code} -> {target} ({self.status})"
+
+
+# ---------------------------------------------------------------------------
+# Spécification « دور المعلم في فطين » : attestation et alertes
+# ---------------------------------------------------------------------------
+
+class SkillCertification(models.Model):
+    """
+    Attestation de l'enseignant sur une skill d'un élève (2.2 / 3.5).
+    Historique : chaque changement est une NOUVELLE ligne ; la dernière est
+    l'attestation courante. Ne modifie jamais StudentProgress.status.
+    """
+
+    class Value(models.TextChoices):
+        CONFIRMED = 'confirmed', _('مؤكدة')
+        REJECTED = 'rejected', _('مرفوضة')
+
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+        related_name='skill_certifications', verbose_name=_('الطالب'),
+    )
+    skill = models.ForeignKey(Skill, on_delete=models.CASCADE, related_name='certifications', verbose_name=_('المهارة'))
+    teacher = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True,
+        related_name='given_certifications', verbose_name=_('المعلم'),
+    )
+    value = models.CharField(_('الشهادة'), max_length=20, choices=Value.choices)
+    reason = models.TextField(_('السبب / الملاحظة'), blank=True, default='', db_comment="Obligatoire si rejected")
+    skill_status = models.CharField(
+        _('حالة المهارة عند الشهادة'), max_length=20, blank=True, default='',
+        db_comment="StudentProgress.status au moment de l'attestation (pour signaler un changement ultérieur)",
+    )
+    created_at = models.DateTimeField(_('التاريخ'), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _('شهادة المعلم')
+        verbose_name_plural = _('شهادات المعلمين')
+        ordering = ['-created_at', '-id']
+        indexes = [models.Index(fields=['student', 'skill', '-created_at'])]
+
+    def __str__(self):
+        return f"{self.student} / {self.skill.code} : {self.value}"
+
+
+class TeacherAlert(models.Model):
+    """
+    Alerte pour l'enseignant (5.2). Une alerte ouverte n'est jamais créée
+    en double pour le même (enseignant, élève, skill, code).
+    """
+
+    class Code(models.TextChoices):
+        NO_PREREQ = 'NO_PREREQ', _('استنفد التمارين دون مكتسب قبلي مناسب')
+        PREREQ_CHAIN = 'PREREQ_CHAIN', _('بلغ الرجوع المتسلسل حده الأقصى')
+        BEHIND_CLASS = 'BEHIND_CLASS', _('متأخر عن أسبوع القسم')
+        LESSON_BLOCKED = 'LESSON_BLOCKED', _('درس مغلق منذ مدة')
+        PLACEMENT_DONE = 'PLACEMENT_DONE', _('أنهى الاختبار التقويمي')
+
+    class Status(models.TextChoices):
+        OPEN = 'open', _('مفتوح')
+        CLOSED = 'closed', _('تمت معالجته')
+
+    teacher = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='alerts', verbose_name=_('المعلم'),
+    )
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='alerts_about', verbose_name=_('الطالب'),
+    )
+    skill = models.ForeignKey(
+        Skill, on_delete=models.CASCADE, null=True, blank=True, related_name='alerts', verbose_name=_('المهارة'),
+    )
+    code = models.CharField(_('الرمز'), max_length=30, choices=Code.choices)
+    data = models.JSONField(_('البيانات'), default=dict, blank=True, db_comment="Le texte est construit côté interface à partir de code + data")
+    status = models.CharField(_('الحالة'), max_length=10, choices=Status.choices, default=Status.OPEN)
+    note = models.TextField(_('ملاحظة المعلم'), blank=True, default='')
+    created_at = models.DateTimeField(_('تاريخ الإنشاء'), auto_now_add=True)
+    closed_at = models.DateTimeField(_('تاريخ الإغلاق'), null=True, blank=True)
+
+    class Meta:
+        verbose_name = _('تنبيه للمعلم')
+        verbose_name_plural = _('تنبيهات المعلمين')
+        ordering = ['status', '-created_at']
+
+    def __str__(self):
+        return f"{self.code} · {self.student} → {self.teacher}"

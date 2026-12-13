@@ -28,6 +28,9 @@ Règles appliquées :
   maîtrisé existe (sinon : retour aux exercices).
 - L'étudiant peut refuser ce retour et passer à une autre skill sans
   faire le prérequis (skip_prerequisite).
+- Retours en chaîne limités à EngineSettings.max_prereq_depth : au-delà,
+  pas de nouveau retour et alerte PREREQ_CHAIN pour l'enseignant.
+  Exercices épuisés sans maîtrise : alerte NO_PREREQ.
 """
 
 from decimal import Decimal
@@ -35,11 +38,11 @@ from decimal import Decimal
 from django.utils import timezone
 
 from skills.models import Chunk, Prerequisite
-from . import engine, trace
+from . import engine, teacher, trace
 from .evaluation import evaluate_group
 from .models import (
     Decision, EngineSettings, ErrorCategory, ExerciseGroup, Intervention, LogAnswer,
-    MasteryLevel, PrerequisiteReturn, StudentProgress,
+    MasteryLevel, PrerequisiteReturn, StudentProgress, TeacherAlert,
 )
 from .path import open_week_for_subject, skill_is_open, subject_of_skill
 
@@ -336,6 +339,18 @@ def _return_to_prerequisite(progress, group, mastery, dominant_error):
     prerequisite, pre_mastery, reason = find_prerequisite(progress.student, progress.skill, dominant_error)
     if prerequisite is None:
         return None
+    # 4.4 : rétrogradation en chaîne limitée à max_prereq_depth étapes.
+    chain = teacher.return_chain(progress.student, progress.skill)
+    if len(chain) >= EngineSettings.load().max_prereq_depth:
+        teacher.raise_alert(
+            progress.student, TeacherAlert.Code.PREREQ_CHAIN, skill=chain[0] if chain else progress.skill,
+            data={
+                'chain': [teacher.skill_ref(s) for s in chain + [progress.skill, prerequisite]],
+                'stopped_at': teacher.skill_ref(progress.skill),
+                'mastery': float(mastery),
+            },
+        )
+        return None
     return PrerequisiteReturn.objects.create(
         student=progress.student, from_skill=progress.skill, to_skill=prerequisite,
         exercise_group=group, dominant_error_type=dominant_error or '',
@@ -368,6 +383,11 @@ def _handle_exhaustion(progress, group, mastery, dominant_error):
             status=PrerequisiteReturn.Status.TEACHER_REVIEW,
             reason=EXHAUSTION_REASON, skill_mastery_before=mastery,
         )
+    teacher.raise_alert(
+        progress.student, TeacherAlert.Code.NO_PREREQ, skill=progress.skill,
+        data={'skill': teacher.skill_ref(progress.skill), 'mastery': float(mastery or 0),
+              'dominant_error_type': dominant_error or None},
+    )
     start_new_cycle(progress)
     return Decision.TEACHER_REVIEW, case
 

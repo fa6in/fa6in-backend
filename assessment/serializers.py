@@ -6,6 +6,7 @@ from rest_framework import serializers
 
 from .models import (
     EngineSettings, Error, ExerciseGroup, LearningTrace, LogAnswer, PrerequisiteReturn, StudentProgress,
+    TeacherAlert,
 )
 
 
@@ -33,13 +34,11 @@ class StudentProgressSerializer(serializers.ModelSerializer):
             'attempts', 'correct_count', 'mastery', 'consecutive_correct',
             'last_error_type', 'status', 'rule_seen', 'example_seen',
             'started_at', 'mastered_at', 'last_activity',
-            'teacher_confirmed_by', 'teacher_confirmed_at', 'teacher_confirmation_note',
         ]
         read_only_fields = [
             'attempts', 'correct_count', 'mastery', 'consecutive_correct',
             'last_error_type', 'status', 'rule_seen', 'example_seen',
             'started_at', 'mastered_at', 'last_activity',
-            'teacher_confirmed_by', 'teacher_confirmed_at', 'teacher_confirmation_note',
         ]
 
 
@@ -82,7 +81,7 @@ class EngineSettingsSerializer(serializers.ModelSerializer):
         model = EngineSettings
         fields = [
             'low_threshold', 'high_threshold', 'required_correct_streak',
-            'min_attempts', 'group_size', 'updated_at',
+            'min_attempts', 'group_size', 'max_prereq_depth', 'reject_reason_min_chars', 'updated_at',
         ]
         read_only_fields = ['updated_at']
 
@@ -135,6 +134,26 @@ class PrerequisiteReturnSerializer(serializers.ModelSerializer):
             'review_note', 'reviewed_by', 'reviewed_by_username', 'created_at', 'resolved_at',
         ]
         read_only_fields = [f for f in fields if f != 'review_note']
+
+    def get_student_name(self, obj):
+        return obj.student.get_full_name() or obj.student.username
+
+
+class TeacherAlertSerializer(serializers.ModelSerializer):
+    """Alerte enseignant (5.2). Seuls `status` et `note` sont modifiables."""
+    student_name = serializers.SerializerMethodField()
+    student_username = serializers.CharField(source='student.username', read_only=True)
+    skill_code = serializers.CharField(source='skill.code', read_only=True, default=None)
+    skill_name = serializers.CharField(source='skill.name', read_only=True, default=None)
+    code_label = serializers.CharField(source='get_code_display', read_only=True)
+
+    class Meta:
+        model = TeacherAlert
+        fields = [
+            'id', 'teacher', 'student', 'student_name', 'student_username', 'skill', 'skill_code', 'skill_name',
+            'code', 'code_label', 'data', 'status', 'note', 'created_at', 'closed_at',
+        ]
+        read_only_fields = [f for f in fields if f not in ('status', 'note')]
 
     def get_student_name(self, obj):
         return obj.student.get_full_name() or obj.student.username

@@ -22,14 +22,17 @@ from django.db import transaction
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 
-from assessment import path as student_path
+from collections import Counter
+
+from assessment import engine as answer_engine, path as student_path, teacher as teacher_svc
 from assessment.evaluation import mastery_level as compute_mastery_level
 from assessment.models import (
-    EngineSettings, ErrorCategory, ExerciseGroup, LogAnswer, PrerequisiteReturn, StudentProgress,
+    EngineSettings, ErrorCategory, ExerciseGroup, Intervention, LogAnswer, PrerequisiteReturn,
+    SkillCertification, StudentProgress, TeacherAlert,
 )
 from curriculum.models import Goal, Lesson, Unit
 from skills.models import Chunk, Skill
-from users.models import Classroom, User, Wilaya, can_follow_student
+from users.models import Classroom, User, Wilaya, can_follow_student, students_of_teacher
 from .serializers import (
     ClassDashboardRowSerializer,
     StudentErrorAnalysisRowSerializer,
@@ -194,6 +197,20 @@ def _classroom_students(request):
     return classroom.students.all()
 
 
+def visible_students(request):
+    """
+    Élèves que l'utilisateur peut suivre : enseignant -> élèves de ses
+    classes actives ; administrateurs -> tous. Filtre ?classroom= appliqué.
+    """
+    students = User.objects.filter(role=User.Role.STUDENT)
+    if request.user.role == User.Role.TEACHER:
+        students = students_of_teacher(request.user)
+    in_classroom = _classroom_students(request)
+    if in_classroom is not None:
+        students = students.filter(pk__in=in_classroom.values('pk'))
+    return students
+
+
 def _followed_student(request, student_id):
     """Élève consultable par l'utilisateur (enseignant : élèves de ses classes)."""
     student = get_object_or_404(User, pk=student_id, role=User.Role.STUDENT)
@@ -202,13 +219,10 @@ def _followed_student(request, student_id):
     return student
 
 
-def _user_brief(user):
-    if user is None:
-        return None
-    return {'id': user.id, 'username': user.username, 'name': user.get_full_name() or user.username}
+_user_brief = teacher_svc.user_brief
 
 
-def _skill_detail(entry, last_groups, settings):
+def _skill_detail(entry, last_groups, settings, certs=None, history=None):
     """Détail d'une skill pour la fiche élève (vue enseignant)."""
     skill, progress = entry['skill'], entry['progress']
     group = last_groups.get(skill.id)
@@ -218,7 +232,9 @@ def _skill_detail(entry, last_groups, settings):
         level = compute_mastery_level(progress.mastery, settings)
     else:
         level = None
-    confirmed = bool(progress and progress.teacher_confirmed_at)
+    intervention = progress.active_intervention if progress and progress.active_intervention_id else None
+    if intervention is not None and intervention.status != Intervention.Status.IN_PROGRESS:
+        intervention = None
     return {
         'id': skill.id,
         'code': skill.code,
@@ -229,6 +245,7 @@ def _skill_detail(entry, last_groups, settings):
         'mastery_level': level,  # low | medium | high | None (pas encore évaluée)
         'attempts': progress.attempts if progress else 0,
         'correct_count': progress.correct_count if progress else 0,
+        'consecutive_correct': progress.consecutive_correct if progress else 0,
         'last_error_type': progress.last_error_type if progress else None,
         'started_at': progress.started_at if progress else None,
         'mastered_at': progress.mastered_at if progress else None,
@@ -248,13 +265,19 @@ def _skill_detail(entry, last_groups, settings):
         'missing_prerequisites': [
             {'id': p.id, 'code': p.code, 'name': p.name} for p in entry.get('missing_prerequisites', [])
         ],
-        'teacher_confirmation': {
-            'confirmed': confirmed,
-            'can_confirm': bool(progress and progress.status == StudentProgress.Status.MASTERED and not confirmed),
-            'confirmed_by': _user_brief(progress.teacher_confirmed_by) if confirmed else None,
-            'confirmed_at': progress.teacher_confirmed_at if confirmed else None,
-            'note': progress.teacher_confirmation_note if confirmed else '',
-        },
+        # 3.3 : intervention en cours, s'il y en a une.
+        'intervention': (
+            {
+                'error_type': intervention.error_type,
+                'step_index': min(intervention.current_step + 1, len(intervention.sequence)),
+                'steps_total': len(intervention.sequence),
+            }
+            if intervention is not None else None
+        ),
+        # 2.2 / 3.5 : attestation de l'enseignant (dernière ligne de l'historique).
+        'teacher_confirmation': teacher_svc.certification_payload(
+            progress, (certs or {}).get(skill.id), (history or {}).get(skill.id, 0),
+        ),
     }
 
 
@@ -285,8 +308,11 @@ class StudentSkillsDetailView(APIView):
         ):
             last_groups.setdefault(group.skill_id, group)
 
-        totals = {'skills_total': 0, 'mastered': 0, 'confirmed': 0, 'in_progress': 0,
-                  'not_started': 0, 'by_level': {'low': 0, 'medium': 0, 'high': 0}}
+        certs = teacher_svc.current_certifications(student)
+        history = Counter(SkillCertification.objects.filter(student=student).values_list('skill_id', flat=True))
+
+        totals = {'skills_total': 0, 'mastered': 0, 'confirmed': 0, 'rejected': 0, 'to_confirm': 0,
+                  'in_progress': 0, 'not_started': 0, 'by_level': {'low': 0, 'medium': 0, 'high': 0}}
         out_subjects = []
         for subject in subjects:
             path = student_path.build_subject_path(student, subject)
@@ -296,7 +322,7 @@ class StudentSkillsDetailView(APIView):
                 for l in u['lessons']:
                     skills = []
                     for entry in l['skills']:
-                        detail = _skill_detail(entry, last_groups, settings)
+                        detail = _skill_detail(entry, last_groups, settings, certs, history)
                         totals['skills_total'] += 1
                         if detail['status'] == 'mastered':
                             totals['mastered'] += 1
@@ -304,8 +330,13 @@ class StudentSkillsDetailView(APIView):
                             totals['in_progress'] += 1
                         else:
                             totals['not_started'] += 1
-                        if detail['teacher_confirmation']['confirmed']:
+                        cert = detail['teacher_confirmation']
+                        if cert['confirmed']:
                             totals['confirmed'] += 1
+                        elif cert['rejected']:
+                            totals['rejected'] += 1
+                        if cert['can_confirm'] and cert['value'] == 'none':
+                            totals['to_confirm'] += 1
                         if detail['mastery_level']:
                             totals['by_level'][detail['mastery_level']] += 1
                         if status_filter and detail['status'] != status_filter:
@@ -332,56 +363,185 @@ class StudentSkillsDetailView(APIView):
         })
 
 
+def _certification_response(student, skill, cert=None):
+    progress = StudentProgress.objects.filter(student=student, skill=skill).first()
+    if cert is None:
+        cert = teacher_svc.current_certifications(student, [skill.id]).get(skill.id)
+    payload = teacher_svc.certification_payload(
+        progress, cert, SkillCertification.objects.filter(student=student, skill=skill).count(),
+    )
+    return {
+        'student_id': student.id,
+        'skill': teacher_svc.skill_ref(skill),
+        'status': progress.status if progress else StudentProgress.Status.NOT_STARTED,
+        'mastery': float(progress.mastery) if progress else 0.0,
+        'teacher_confirmation': payload,
+        'certification': payload,
+    }
+
+
+def _certify(request, student, skill, value, reason):
+    try:
+        with transaction.atomic():
+            cert = teacher_svc.certify(student, skill, request.user, value, reason)
+    except teacher_svc.CertificationError as error:
+        current = teacher_svc.current_certifications(student, [skill.id]).get(skill.id)
+        body = {'detail': error.message, 'code': error.code}
+        if error.code == 'already_confirmed' and current is not None:
+            body.update(confirmed_by=_user_brief(current.teacher), confirmed_at=current.created_at)
+        return Response(body, status=status.HTTP_400_BAD_REQUEST)
+    return Response(_certification_response(student, skill, cert))
+
+
+class SkillCertificationView(APIView):
+    """
+    GET  /api/analytics/students/<id>/skills/<skill_id>/certification/
+         -> attestation courante + historique complet (le plus récent d'abord)
+    POST /api/analytics/students/<id>/skills/<skill_id>/certification/
+         {"value": "confirmed" | "rejected", "reason": "..."}
+
+    2.2 / 3.5 : confirmer (skill maîtrisée) ou refuser avec une raison
+    obligatoire (>= reject_reason_min_chars). Chaque changement ajoute une
+    ligne d'historique. Ne change jamais le statut ni le parcours de l'élève.
+    """
+    permission_classes = [IsTeacherOrAdmin]
+
+    def get(self, request, student_id, skill_id):
+        student = _followed_student(request, student_id)
+        skill = get_object_or_404(Skill, pk=skill_id)
+        history = SkillCertification.objects.filter(student=student, skill=skill).select_related('teacher')
+        return Response({
+            **_certification_response(student, skill),
+            'history': [
+                {'value': c.value, 'reason': c.reason, 'by': _user_brief(c.teacher),
+                 'at': c.created_at, 'skill_status_at': c.skill_status}
+                for c in history
+            ],
+        })
+
+    def post(self, request, student_id, skill_id):
+        student = _followed_student(request, student_id)
+        skill = get_object_or_404(Skill, pk=skill_id)
+        return _certify(request, student, skill, request.data.get('value'), request.data.get('reason'))
+
+
 class ConfirmSkillMasteryView(APIView):
     """
-    POST /api/analytics/students/<student_id>/skills/<skill_id>/confirm-mastery/
-    {"note": "..."}  (facultatif)
+    POST /api/analytics/students/<id>/skills/<skill_id>/confirm-mastery/  {"note": "..."}
 
-    L'enseignant confirme une maîtrise DÉJÀ déclarée par le moteur
-    (statut 'mastered') : le statut ne change pas, on enregistre qui a
-    confirmé, quand et pourquoi. 400 si la skill n'est pas maîtrisée.
+    Raccourci conservé pour compatibilité : équivaut à
+    certification/ avec {"value": "confirmed", "reason": note}.
     """
     permission_classes = [IsTeacherOrAdmin]
 
     def post(self, request, student_id, skill_id):
         student = _followed_student(request, student_id)
         skill = get_object_or_404(Skill, pk=skill_id)
-        with transaction.atomic():
-            progress = (
-                StudentProgress.objects.select_for_update()
-                .filter(student=student, skill=skill).first()
-            )
-            if progress is None or progress.status != StudentProgress.Status.MASTERED:
-                return Response(
-                    {'detail': "Cette skill n'est pas encore maîtrisée par l'élève : rien à confirmer.",
-                     'code': 'not_mastered'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if progress.teacher_confirmed_at is not None:
-                return Response(
-                    {'detail': "La maîtrise de cette skill est déjà confirmée.", 'code': 'already_confirmed',
-                     'confirmed_by': _user_brief(progress.teacher_confirmed_by),
-                     'confirmed_at': progress.teacher_confirmed_at},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            progress.teacher_confirmed_by = request.user
-            progress.teacher_confirmed_at = timezone.now()
-            progress.teacher_confirmation_note = (request.data.get('note') or '').strip()
-            progress.save(update_fields=[
-                'teacher_confirmed_by', 'teacher_confirmed_at', 'teacher_confirmation_note', 'last_activity',
-            ])
-        return Response({
-            'student_id': student.id,
-            'skill': {'id': skill.id, 'code': skill.code, 'name': skill.name},
-            'status': progress.status,
-            'mastery': float(progress.mastery),
-            'teacher_confirmation': {
-                'confirmed': True,
-                'confirmed_by': _user_brief(request.user),
-                'confirmed_at': progress.teacher_confirmed_at,
-                'note': progress.teacher_confirmation_note,
-            },
+        return _certify(request, student, skill, SkillCertification.Value.CONFIRMED, request.data.get('note'))
+
+
+class SkillAnswersView(APIView):
+    """
+    GET /api/analytics/students/<id>/skills/<skill_id>/answers/
+
+    3.3, 3e niveau de la fiche élève : chaque réponse à un exercice de la
+    skill, dans l'ordre chronologique : question, choix de l'élève, bonne
+    réponse, juste/faux, type d'erreur et message de feedback.
+    """
+    permission_classes = [IsTeacherOrAdmin]
+
+    CONTEXT = {True: 'group', False: 'free'}
+
+    def get(self, request, student_id, skill_id):
+        student = _followed_student(request, student_id)
+        skill = get_object_or_404(Skill, pk=skill_id)
+        logs = (
+            LogAnswer.objects.filter(student=student, skill=skill)
+            .select_related('chunk', 'error_detail').order_by('timestamp', 'id')
+        )
+        rows = []
+        for log in logs:
+            chunk = log.chunk
+            option = answer_engine.selected_option(chunk, log.answer)
+            feedback = None
+            if not log.is_correct and log.error_type:
+                feedback = answer_engine.answer_feedback(skill, log.error_type, option, log.error_detail)['message']
+            rows.append({
+                'id': log.id,
+                'timestamp': log.timestamp,
+                'chunk': {'id': chunk.id, 'code': chunk.code, 'content': chunk.content, 'title': chunk.title},
+                'options': [
+                    (o.get('text') if isinstance(o, dict) else o) for o in (chunk.options or [])
+                ],
+                'answer': log.answer,
+                'selected_option': (option or {}).get('text') if option else None,
+                'correct_answer': chunk.correct_answer,
+                'is_correct': log.is_correct,
+                'error_type': log.error_type,
+                'error_source': log.error_source or None,
+                'feedback': feedback,
+                'time_taken': log.time_taken,
+                'context': (
+                    'intervention' if log.intervention_id
+                    else 'group' if log.exercise_group_id else 'free'
+                ),
+            })
+        return Response({'student_id': student.id, 'skill': teacher_svc.skill_ref(skill), 'answers': rows})
+
+
+def classroom_overview(students, teacher=None, days=14):
+    """
+    3.2 ب « صورة القسم » : skills où le plus d'élèves de la classe sont en
+    difficulté (essayées ces `days` derniers jours, non maîtrisées), avec
+    l'erreur dominante de la classe, et répartition des types d'erreur.
+    """
+    student_ids = list(students.values_list('pk', flat=True))
+    since = timezone.now() - timedelta(days=days)
+    logs = LogAnswer.objects.filter(student_id__in=student_ids, timestamp__gte=since)
+    tried = {}
+    for skill_id, student_id in logs.values_list('skill_id', 'student_id').distinct():
+        tried.setdefault(skill_id, set()).add(student_id)
+    mastered = set(
+        StudentProgress.objects.filter(
+            student_id__in=student_ids, skill_id__in=tried.keys(), status=StudentProgress.Status.MASTERED,
+        ).values_list('skill_id', 'student_id')
+    )
+    errors_by_skill = {}
+    for skill_id, error_type, n in (
+        logs.filter(is_correct=False).values('skill_id', 'error_type').annotate(n=Count('id'))
+        .values_list('skill_id', 'error_type', 'n')
+    ):
+        errors_by_skill.setdefault(skill_id, {})[error_type] = n
+    skills = {sk.id: sk for sk in Skill.objects.filter(pk__in=tried.keys())}
+    rows = []
+    for skill_id, who in tried.items():
+        not_mastered = sum(1 for sid in who if (skill_id, sid) not in mastered)
+        if not not_mastered:
+            continue
+        errors = errors_by_skill.get(skill_id, {})
+        dominant = max(errors, key=errors.get) if errors else None
+        rows.append({
+            'skill': teacher_svc.skill_ref(skills[skill_id]),
+            'students_tried': len(who),
+            'students_not_mastered': not_mastered,
+            'dominant_error_type': dominant,
+            'errors': errors,
         })
+    rows.sort(key=lambda r: (-r['students_not_mastered'], r['skill']['code']))
+    distribution = {c.value: 0 for c in ErrorCategory}
+    for error_type, n in logs.filter(is_correct=False).values('error_type').annotate(n=Count('id')).values_list('error_type', 'n'):
+        if error_type in distribution:
+            distribution[error_type] = n
+    return {
+        'period_days': days,
+        'class_size': len(student_ids),
+        'struggling_skills': rows[:10],
+        'error_distribution': distribution,
+        'open_alerts': (
+            TeacherAlert.objects.filter(teacher=teacher, student_id__in=student_ids, status=TeacherAlert.Status.OPEN).count()
+            if teacher is not None else None
+        ),
+    }
 
 
 class ClassDashboardView(APIView):
@@ -395,7 +555,7 @@ class ClassDashboardView(APIView):
     permission_classes = [IsTeacherOrAdmin]
 
     def get(self, request):
-        rows = students_progress_rows(level_id=request.query_params.get('level'), students=_classroom_students(request))
+        rows = students_progress_rows(level_id=request.query_params.get('level'), students=visible_students(request))
         serializer = ClassDashboardRowSerializer(rows, many=True)
         return Response(serializer.data)
 
@@ -410,7 +570,7 @@ class StudentErrorAnalysisView(APIView):
     permission_classes = [IsTeacherOrAdmin]
 
     def get(self, request, student_id):
-        student = get_object_or_404(User, pk=student_id, role=User.Role.STUDENT)
+        student = _followed_student(request, student_id)
 
         days = int(request.query_params.get('days', 7))
         since = timezone.now() - timedelta(days=days)
@@ -517,7 +677,7 @@ class TeacherDashboardOverviewView(APIView):
     permission_classes = [IsTeacherOrAdmin]
 
     def get(self, request):
-        students = User.objects.filter(role=User.Role.STUDENT)
+        students = visible_students(request)
         level_id = request.query_params.get('level')
         if level_id:
             students = students.filter(student_profile__level_id=level_id)
@@ -552,7 +712,7 @@ class TeacherDashboardStudentsProgressView(APIView):
     permission_classes = [IsTeacherOrAdmin]
 
     def get(self, request):
-        rows = students_progress_rows(level_id=request.query_params.get('level'), students=_classroom_students(request))
+        rows = students_progress_rows(level_id=request.query_params.get('level'), students=visible_students(request))
         return Response(ClassDashboardRowSerializer(rows, many=True).data)
 
 
@@ -571,12 +731,13 @@ class TeacherDashboardUnitsPerformanceView(APIView):
         if subject_id:
             units = units.filter(subject_id=subject_id)
 
+        students = visible_students(request)
         rows = []
         for unit in units:
             skill_ids = list(
                 Skill.objects.filter(goal__lesson__unit=unit).values_list('id', flat=True)
             )
-            progress_qs = StudentProgress.objects.filter(skill_id__in=skill_ids)
+            progress_qs = StudentProgress.objects.filter(skill_id__in=skill_ids, student__in=students)
             rows.append({
                 'unit_id': unit.id,
                 'unit_code': unit.code,
@@ -586,7 +747,7 @@ class TeacherDashboardUnitsPerformanceView(APIView):
                 'students_mastered': progress_qs.filter(
                     status=StudentProgress.Status.MASTERED
                 ).values('student').distinct().count(),
-                'attempts_count': LogAnswer.objects.filter(skill_id__in=skill_ids).count(),
+                'attempts_count': LogAnswer.objects.filter(skill_id__in=skill_ids, student__in=students).count(),
             })
 
         return Response(UnitPerformanceRowSerializer(rows, many=True).data)
@@ -603,7 +764,7 @@ class StudentSummaryView(APIView):
     permission_classes = [IsTeacherOrAdmin]
 
     def get(self, request, student_id):
-        student = get_object_or_404(User, pk=student_id, role=User.Role.STUDENT)
+        student = _followed_student(request, student_id)
         progress_qs = StudentProgress.objects.filter(student=student)
         logs = LogAnswer.objects.filter(student=student)
         wrong = logs.filter(is_correct=False)

@@ -124,6 +124,27 @@ r = t.post(url.format(C), {'note': 'vérifié en classe'}, format='json')
 check("confirmer C = 200", r.status_code == 200, r.json())
 r = t.post(url.format(C), {}, format='json')
 check("reconfirmer C = 400 already_confirmed", r.status_code == 400 and r.json().get('code') == 'already_confirmed')
+cert = f'/api/analytics/students/{sid1}/skills/{{}}/certification/'
+r = t.post(cert.format(A), {'value': 'rejected'}, format='json')
+check("refuser A sans raison = 400 reason_required", r.status_code == 400 and r.json().get('code') == 'reason_required')
+r = t.post(cert.format(A), {'value': 'rejected', 'reason': 'يخلط بين الآحاد والعشرات'}, format='json')
+check("refuser A avec raison = 200", r.status_code == 200 and r.json()['certification']['value'] == 'rejected', r.json())
+r = t.post(cert.format(C), {'value': 'rejected', 'reason': 'أجاب بسرعة، أريد التحقق في القسم'}, format='json')
+check("changer d'avis sur C (refus) = 200", r.status_code == 200, r.json())
+hist = t.get(cert.format(C)).json()['history']
+check("historique C = [rejected, confirmed]", [h['value'] for h in hist] == ['rejected', 'confirmed'], hist)
+r = t.post(cert.format(C), {'value': 'confirmed', 'reason': 'تحقق في القسم'}, format='json')
+check("reconfirmer C après refus = 200", r.status_code == 200, r.json())
+r = t.post(f"/api/auth/classrooms/{IDS['classroom']}/certify-all/", {}, format='json')
+check("تأكيد الكل = 200", r.status_code == 200, r.json())
+ans = t.get(f'/api/analytics/students/{sid1}/skills/{A}/answers/').json()
+check("réponses A : liste avec choix et type d'erreur",
+      len(ans['answers']) > 0 and all('selected_option' in a and 'error_type' in a for a in ans['answers']), ans)
+dash = t.get(f"/api/auth/classrooms/{IDS['classroom']}/dashboard/").json()
+check("tableau de bord classe : overview", 'struggling_skills' in dash['overview'] and 'error_distribution' in dash['overview'], dash.keys())
+al = t.get('/api/alerts/?status=open').json()
+al = al.get('results', al) if isinstance(al, dict) else al
+check("liste des alertes accessible", isinstance(al, list), al)
 r = t.post('/api/auth/classrooms/', {'name': 'X', 'level': 1}, format='json')
 check("créer une classe = 403 pour un enseignant", r.status_code == 403, r.status_code)
 
@@ -134,6 +155,9 @@ rows = rows.get('results', rows) if isinstance(rows, dict) else rows
 check("ne voit aucune classe", rows == [])
 check("fiche skills de l'élève = 403", o.get(f'/api/analytics/students/{sid1}/skills/').status_code == 403)
 check("confirmer = 403", o.post(url.format(C), {}, format='json').status_code == 403)
+check("historique attestation = 403", o.get(cert.format(C)).status_code == 403)
+check("réponses = 403", o.get(f'/api/analytics/students/{sid1}/skills/{A}/answers/').status_code == 403)
+check("résumé élève (ancienne API) = 403", o.get(f'/api/analytics/students/{sid1}/summary/').status_code == 403)
 check("élèves de la classe = 404", o.get(f"/api/auth/classrooms/{IDS['classroom']}/students/").status_code == 404)
 
 print(f"\nRésultat : {sum(results)}/{len(results)} vérifications OK")

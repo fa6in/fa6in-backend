@@ -180,17 +180,28 @@ class ClassroomSerializer(serializers.ModelSerializer):
         many=True, required=False, queryset=User.objects.filter(role=User.Role.STUDENT),
     )
     students_count = serializers.SerializerMethodField()
+    open_alerts = serializers.SerializerMethodField()
 
     class Meta:
         model = Classroom
         fields = [
             'id', 'name', 'level', 'level_name', 'school', 'wilaya', 'wilaya_name',
-            'teachers', 'students', 'students_count', 'is_active', 'created_at',
+            'teachers', 'students', 'students_count', 'open_alerts', 'is_active', 'created_at',
         ]
         read_only_fields = ['created_at']
 
     def get_students_count(self, obj):
         return obj.students.count()
+
+    def get_open_alerts(self, obj):
+        """3.1 : alertes ouvertes de l'enseignant connecté pour les élèves de la classe."""
+        from assessment.models import TeacherAlert
+
+        request = self.context.get('request')
+        alerts = TeacherAlert.objects.filter(student__in=obj.students.all(), status=TeacherAlert.Status.OPEN)
+        if request is not None and request.user.role == User.Role.TEACHER:
+            alerts = alerts.filter(teacher=request.user)
+        return alerts.count()
 
 
 class ClassroomStudentsSerializer(serializers.Serializer):

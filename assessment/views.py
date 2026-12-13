@@ -19,15 +19,15 @@ from curriculum.models import Unit
 from curriculum.views import IsTeacherOrAdminOrReadOnly
 from skills.models import Skill, Prerequisite, Chunk
 from skills.serializers import ChunkSerializer
-from users.models import User
+from users.models import User, can_follow_student, students_of_teacher
 from . import decision, engine, path as student_path
 from .models import (
     Decision, EngineSettings, Error, ErrorCategory, ExerciseGroup, Intervention, LearningTrace,
-    LogAnswer, PrerequisiteReturn, StudentProgress,
+    LogAnswer, PrerequisiteReturn, StudentProgress, TeacherAlert,
 )
 from .serializers import (
     EngineSettingsSerializer, ErrorSerializer, LearningTraceSerializer, LogAnswerSerializer,
-    PrerequisiteReturnSerializer, StudentProgressSerializer,
+    PrerequisiteReturnSerializer, StudentProgressSerializer, TeacherAlertSerializer,
 )
 
 
@@ -46,12 +46,26 @@ class IsTeacherOrAdmin(permissions.BasePermission):
 
 def _ensure_can_act_for_student(request, student):
     """
-    Un étudiant ne peut agir que sur son propre compte ; enseignants/admins
-    peuvent consulter/agir pour n'importe quel étudiant (supervision).
+    Un étudiant ne peut agir que sur son propre compte ; un enseignant
+    seulement pour les élèves de ses classes ; les administrateurs pour tous.
     """
-    staff_roles = (User.Role.ADMIN, User.Role.REGIONAL_ADMIN, User.Role.TEACHER)
-    if request.user != student and request.user.role not in staff_roles:
+    if request.user == student:
+        return
+    if request.user.role == User.Role.TEACHER:
+        if not can_follow_student(request.user, student):
+            raise PermissionDenied("Cet élève n'appartient à aucune de vos classes.")
+        return
+    if request.user.role not in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN):
         raise PermissionDenied("Vous ne pouvez agir que pour votre propre compte.")
+
+
+def _restrict_to_followed(qs, user, field='student'):
+    """Enseignant : seulement les élèves de ses classes ; élève : lui-même."""
+    if user.role in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN):
+        return qs
+    if user.role == User.Role.TEACHER:
+        return qs.filter(**{f'{field}__in': students_of_teacher(user)})
+    return qs.filter(**{field: user})
 
 
 def _locked_skill_response(request, skill):
@@ -236,11 +250,7 @@ class StudentProgressViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, v
     filterset_fields = ['student', 'skill', 'status']
 
     def get_queryset(self):
-        qs = super().get_queryset()
-        user = self.request.user
-        if user.role in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN, User.Role.TEACHER):
-            return qs
-        return qs.filter(student=user)
+        return _restrict_to_followed(super().get_queryset(), self.request.user)
 
     @action(detail=False, methods=['get'])
     def next_recommendation(self, request):
@@ -284,11 +294,7 @@ class LogAnswerViewSet(mixins.CreateModelMixin, mixins.ListModelMixin,
     filterset_fields = ['student', 'skill', 'chunk', 'is_correct']
 
     def get_queryset(self):
-        qs = super().get_queryset()
-        user = self.request.user
-        if user.role in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN, User.Role.TEACHER):
-            return qs
-        return qs.filter(student=user)
+        return _restrict_to_followed(super().get_queryset(), self.request.user)
 
     def perform_create(self, serializer):
         log = serializer.save(student=self.request.user)
@@ -881,7 +887,7 @@ class ReviewCaseViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
         qs = PrerequisiteReturn.objects.select_related('student', 'from_skill', 'to_skill', 'reviewed_by')
         if self.action == 'list' and 'status' not in self.request.query_params:
             qs = qs.filter(status=PrerequisiteReturn.Status.TEACHER_REVIEW)
-        return qs
+        return _restrict_to_followed(qs, self.request.user)
 
     def perform_update(self, serializer):
         instance = serializer.instance
@@ -892,3 +898,33 @@ class ReviewCaseViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
                 'resolved_at': timezone.now(),
             }
         serializer.save(reviewed_by=self.request.user, **extra)
+
+
+class TeacherAlertViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                          mixins.UpdateModelMixin, viewsets.GenericViewSet):
+    """
+    /api/alerts/            ?status=open|closed&code=&student=
+    /api/alerts/{id}/       PATCH {"status": "closed", "note": "..."}
+
+    Spécification 3.4 / 5.2 : alertes de l'enseignant connecté (les
+    administrateurs voient toutes les alertes). Fermer une alerte enregistre
+    la date ; la rouvrir l'efface.
+    """
+    serializer_class = TeacherAlertSerializer
+    permission_classes = [IsTeacherOrAdmin]
+    filterset_fields = ['status', 'code', 'student', 'skill']
+
+    def get_queryset(self):
+        qs = TeacherAlert.objects.select_related('student', 'skill', 'teacher')
+        if self.request.user.role == User.Role.TEACHER:
+            qs = qs.filter(teacher=self.request.user)
+        return qs
+
+    def perform_update(self, serializer):
+        new_status = serializer.validated_data.get('status', serializer.instance.status)
+        closed_at = serializer.instance.closed_at
+        if new_status == TeacherAlert.Status.CLOSED and closed_at is None:
+            closed_at = timezone.now()
+        elif new_status == TeacherAlert.Status.OPEN:
+            closed_at = None
+        serializer.save(closed_at=closed_at)

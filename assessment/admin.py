@@ -6,7 +6,7 @@ from django.contrib import admin
 
 from .models import (
     EngineSettings, Error, ExerciseGroup, Intervention, LearningTrace, LogAnswer,
-    PrerequisiteReturn, StudentProgress,
+    PrerequisiteReturn, SkillCertification, StudentProgress, TeacherAlert,
 )
 
 
@@ -103,3 +103,19 @@ class PrerequisiteReturnAdmin(admin.ModelAdmin):
     list_filter = ('status', 'dominant_error_type')
     search_fields = ('student__username', 'from_skill__code', 'to_skill__code')
     raw_id_fields = ('student', 'from_skill', 'to_skill', 'exercise_group', 'reviewed_by')
+
+
+@admin.register(SkillCertification)
+class SkillCertificationAdmin(admin.ModelAdmin):
+    list_display = ('created_at', 'student', 'skill', 'value', 'teacher', 'skill_status')
+    list_filter = ('value',)
+    search_fields = ('student__username', 'skill__code', 'teacher__username')
+    raw_id_fields = ('student', 'skill', 'teacher')
+
+
+@admin.register(TeacherAlert)
+class TeacherAlertAdmin(admin.ModelAdmin):
+    list_display = ('created_at', 'teacher', 'student', 'code', 'skill', 'status')
+    list_filter = ('code', 'status')
+    search_fields = ('student__username', 'teacher__username', 'skill__code')
+    raw_id_fields = ('teacher', 'student', 'skill')

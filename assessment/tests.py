@@ -86,6 +86,12 @@ class FatinFlowTestCase(APITestCase):
             lesson.is_published = True
             lesson.save()
 
+        # L'enseignant ne suit que les élèves de ses classes.
+        from users.models import Classroom
+        self.classroom = Classroom.objects.create(name='1M-A', level=self.level, school='مدرسة النور')
+        self.classroom.teachers.add(self.teacher)
+        self.classroom.students.add(self.student)
+
     # ---- helpers -------------------------------------------------------
 
     def url(self, name, **kwargs):
@@ -514,12 +520,9 @@ class FatinFlowTestCase(APITestCase):
         self.assertEqual(sum(summary['errors_by_category'].values()), 3)
 
     def test_teacher_follows_only_students_of_own_classroom_and_confirms_mastery(self):
-        from users.models import Classroom
         other_teacher = make_user('salem', User.Role.TEACHER)
         other_student = make_user('fatima', User.Role.STUDENT)
-        classroom = Classroom.objects.create(name='1M-A', level=self.level, school='مدرسة النور')
-        classroom.teachers.add(self.teacher)
-        classroom.students.add(self.student)
+        classroom = self.classroom
         self.master(self.s_concept)
 
         # Liste des classes et des élèves de la classe.
@@ -576,6 +579,133 @@ class FatinFlowTestCase(APITestCase):
         self.assertEqual(self.client.get(detail_url).status_code, 403)
         self.assertEqual(confirm(self.s_concept).status_code, 403)
         self.assertEqual(self.client.get(reverse('classroom-students', kwargs={'pk': classroom.id})).status_code, 404)
+
+    # ---- Spécification « دور المعلم » : attestation, réponses, alertes ----
+
+    def cert_url(self, skill, kind='certification'):
+        return reverse(f'student-skill-{kind}', kwargs={'student_id': self.student.id, 'skill_id': skill.id})
+
+    def test_certification_reject_with_reason_history_and_certify_all(self):
+        from .models import SkillCertification
+        self.master(self.s_concept)
+        self.master(self.s_repr)
+        StudentProgress.objects.create(student=self.student, skill=self.s_add_same, attempts=2)
+        self.client.force_authenticate(self.teacher)
+
+        # Refus : raison obligatoire (>= 10 caractères).
+        r = self.client.post(self.cert_url(self.s_concept), {'value': 'rejected'}, format='json')
+        self.assertEqual((r.status_code, r.data['code']), (400, 'reason_required'))
+        r = self.client.post(self.cert_url(self.s_concept), {'value': 'rejected', 'reason': 'قصير'}, format='json')
+        self.assertEqual(r.data['code'], 'reason_required')
+        r = self.client.post(self.cert_url(self.s_concept),
+                             {'value': 'rejected', 'reason': 'يجيب بسرعة دون أن يعدّ'}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data['certification']['value'], 'rejected')
+        # Refuser une skill non travaillée : impossible.
+        r = self.client.post(self.cert_url(self.s_mult), {'value': 'rejected', 'reason': 'سبب طويل بما يكفي'}, format='json')
+        self.assertEqual(r.data['code'], 'not_started')
+        # Confirmer une skill non maîtrisée : impossible ; la refuser : possible.
+        r = self.client.post(self.cert_url(self.s_add_same), {'value': 'confirmed'}, format='json')
+        self.assertEqual(r.data['code'], 'not_mastered')
+
+        # Changement d'avis : nouvelle ligne, l'ancienne est gardée.
+        r = self.client.post(self.cert_url(self.s_concept), {'value': 'confirmed', 'reason': 'تحسن'}, format='json')
+        self.assertEqual(r.data['certification']['value'], 'confirmed')
+        history = self.client.get(self.cert_url(self.s_concept)).data['history']
+        self.assertEqual([h['value'] for h in history], ['confirmed', 'rejected'])
+        self.assertEqual(history[1]['reason'], 'يجيب بسرعة دون أن يعدّ')
+        # La skill reste maîtrisée : l'attestation ne change pas le statut.
+        self.assertEqual(StudentProgress.objects.get(student=self.student, skill=self.s_concept).status, 'mastered')
+
+        # « تأكيد الكل » : seulement les skills maîtrisées sans attestation (s_repr).
+        r = self.client.post(reverse('classroom-certify-all', kwargs={'pk': self.classroom.id}), {}, format='json')
+        self.assertEqual(r.data['confirmed'], 1)
+        r = self.client.post(reverse('classroom-certify-all', kwargs={'pk': self.classroom.id}), {}, format='json')
+        self.assertEqual(r.data['confirmed'], 0)
+        self.assertEqual(SkillCertification.objects.filter(student=self.student).count(), 3)
+
+        detail = self.client.get(reverse('student-skills-detail', kwargs={'student_id': self.student.id})).data
+        self.assertEqual((detail['summary']['confirmed'], detail['summary']['to_confirm']), (2, 0))
+
+    def test_skill_answers_list_choice_and_error_type(self):
+        skill = self.s_concept
+        self.exercises(skill, ['procedural'] * 6)
+        self.start(skill)
+        self.play(skill, [False, True])
+        self.client.force_authenticate(self.teacher)
+        rows = self.client.get(self.cert_url(skill, 'answers')).data['answers']
+        self.assertEqual(len(rows), 2)
+        self.assertEqual((rows[0]['selected_option'], rows[0]['is_correct'], rows[0]['error_type']), ('خطأ', False, 'procedure'))
+        self.assertEqual(rows[0]['feedback'], 'تغذية راجعة procedural')
+        self.assertEqual((rows[0]['context'], rows[0]['correct_answer']), ('group', 'صح'))
+        self.assertTrue(rows[1]['is_correct'])
+
+    def test_alert_no_prereq_on_exhaustion_without_duplicates_and_close(self):
+        from .models import TeacherAlert
+        skill = self.s_concept  # aucun prérequis
+        self.exercises(skill, ['concept'] * 4)
+        self.start(skill)
+        self.play(skill, [True, False, False, False])  # épuisé, non maîtrisé
+        alerts = TeacherAlert.objects.filter(teacher=self.teacher, student=self.student, code='NO_PREREQ')
+        self.assertEqual(alerts.count(), 1)
+
+        self.client.force_authenticate(self.teacher)
+        rows = self.client.get(reverse('alert-list'), {'status': 'open'}).data
+        rows = rows['results'] if isinstance(rows, dict) else rows
+        self.assertEqual([(a['code'], a['skill']) for a in rows], [('NO_PREREQ', skill.id)])
+        cls = self.client.get(reverse('classroom-list')).data
+        cls = cls['results'] if isinstance(cls, dict) else cls
+        self.assertEqual(cls[0]['open_alerts'], 1)
+        r = self.client.patch(reverse('alert-detail', kwargs={'pk': rows[0]['id']}),
+                              {'status': 'closed', 'note': 'تحدثت مع وليّه'}, format='json')
+        self.assertEqual((r.data['status'], r.data['note']), ('closed', 'تحدثت مع وليّه'))
+        self.assertIsNotNone(r.data['closed_at'])
+
+        other = make_user('salem', User.Role.TEACHER)
+        self.client.force_authenticate(other)
+        rows = self.client.get(reverse('alert-list')).data
+        self.assertEqual(rows['results'] if isinstance(rows, dict) else rows, [])
+
+    def test_prerequisite_chain_stops_at_max_depth_with_alert(self):
+        from .models import TeacherAlert
+        # Chaîne : add_diff -> add_same -> repr -> concept (profondeur max 2).
+        Prerequisite.objects.create(skill=self.s_add_same, prerequisite=self.s_repr)
+        Prerequisite.objects.create(skill=self.s_repr, prerequisite=self.s_concept)
+        for skill in (self.s_add_diff, self.s_add_same, self.s_repr):
+            self.exercises(skill, ['concept'] * 6)
+        self.client.force_authenticate(self.student)
+        steps = []
+        for skill in (self.s_add_diff, self.s_add_same, self.s_repr):
+            self.nxt(skill), self.nxt(skill)  # règle, exemple
+            steps.append(self.play(skill, [False] * 5)[1][-1])
+        self.assertEqual([r['decision'] for r in steps], ['prerequisite_return', 'prerequisite_return', 'intervention'])
+        self.assertIsNone(steps[2]['redirect'])
+        alert = TeacherAlert.objects.get(teacher=self.teacher, code='PREREQ_CHAIN')
+        self.assertEqual([c['code'] for c in alert.data['chain']],
+                         [self.s_add_diff.code, self.s_add_same.code, self.s_repr.code, self.s_concept.code])
+
+    def test_classroom_dashboard_overview_and_access_restricted_everywhere(self):
+        skill = self.s_concept
+        self.exercises(skill, ['concept'] * 6)
+        self.start(skill)
+        self.play(skill, [False, False])
+        self.client.force_authenticate(self.teacher)
+        data = self.client.get(reverse('classroom-dashboard', kwargs={'pk': self.classroom.id})).data
+        overview = data['overview']
+        self.assertEqual(overview['class_size'], 1)
+        self.assertEqual(overview['struggling_skills'][0]['skill']['id'], skill.id)
+        self.assertEqual(overview['struggling_skills'][0]['dominant_error_type'], 'concept')
+        self.assertEqual(overview['error_distribution']['concept'], 2)
+        self.assertEqual(data['students'][0]['open_alerts'], 0)
+
+        # Un enseignant sans classe ne voit plus rien des anciennes API.
+        other = make_user('salem', User.Role.TEACHER)
+        self.client.force_authenticate(other)
+        self.assertEqual(self.client.get(reverse('teacher-dashboard-students-progress')).data, [])
+        self.assertEqual(self.client.get(reverse('student-summary', kwargs={'student_id': self.student.id})).status_code, 403)
+        self.assertEqual(self.client.get(reverse('student-error-analysis', kwargs={'student_id': self.student.id})).status_code, 403)
+        self.assertEqual(self.client.get(self.url('student-learning-trace')).status_code, 403)
+        self.assertEqual(self.client.get(reverse('teacher-dashboard-overview')).data['total_students'], 0)
 
     def test_admin_attention_and_wilaya_reports(self):
         admin = make_user('boss', User.Role.ADMIN)

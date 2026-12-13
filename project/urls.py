@@ -63,6 +63,7 @@ urlpatterns = [
 
     # Decision Engine (Revue de l'API - Problèmes 1, 2, 3)
     path('api/students/', include('assessment.student_urls')),
+    path('api/alerts/', include('assessment.alert_urls')),
     
     # Analytics
     path('api/analytics/', include('analytics.urls')),

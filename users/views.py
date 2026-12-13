@@ -451,16 +451,61 @@ class ClassroomViewSet(viewsets.ModelViewSet):
     def remove_students(self, request, pk=None):
         return self._change_students(request, add=False)
 
-    @action(detail=True, methods=['get'])
-    def students(self, request, pk=None):
-        """Élèves de la classe : skills commencées / maîtrisées, mastery moyen, suivi."""
+    @staticmethod
+    def _brief(classroom):
+        return {'id': classroom.id, 'name': classroom.name, 'level': classroom.level_id,
+                'level_name': classroom.level.name, 'school': classroom.school}
+
+    def _student_rows(self, classroom):
         from analytics.views import students_progress_rows  # évite un import circulaire
         from analytics.serializers import ClassDashboardRowSerializer
+        from assessment.models import TeacherAlert
+
+        rows = ClassDashboardRowSerializer(students_progress_rows(students=classroom.students.all()), many=True).data
+        alerts = TeacherAlert.objects.filter(student__in=classroom.students.all(), status=TeacherAlert.Status.OPEN)
+        if self.request.user.role == User.Role.TEACHER:
+            alerts = alerts.filter(teacher=self.request.user)
+        counts = {}
+        for student_id in alerts.values_list('student_id', flat=True):
+            counts[student_id] = counts.get(student_id, 0) + 1
+        for row in rows:
+            row['open_alerts'] = counts.get(row['student_id'], 0)
+        return rows
+
+    @action(detail=True, methods=['get'])
+    def students(self, request, pk=None):
+        """3.2 أ : élèves de la classe (skills, mastery, suivi, alertes ouvertes)."""
+        classroom = self.get_object()
+        return Response({'classroom': self._brief(classroom), 'students': self._student_rows(classroom)})
+
+    @action(detail=True, methods=['get'])
+    def dashboard(self, request, pk=None):
+        """3.2 : liste des élèves + « صورة القسم » (skills difficiles, répartition des erreurs)."""
+        from analytics.views import classroom_overview
 
         classroom = self.get_object()
-        rows = students_progress_rows(students=classroom.students.all())
+        teacher = request.user if request.user.role == User.Role.TEACHER else None
         return Response({
-            'classroom': {'id': classroom.id, 'name': classroom.name, 'level': classroom.level_id,
-                          'level_name': classroom.level.name, 'school': classroom.school},
-            'students': ClassDashboardRowSerializer(rows, many=True).data,
+            'classroom': self._brief(classroom),
+            'students': self._student_rows(classroom),
+            'overview': classroom_overview(classroom.students.all(), teacher=teacher),
         })
+
+    @action(detail=True, methods=['post'], url_path='certify-all')
+    def certify_all(self, request, pk=None):
+        """
+        3.5 « تأكيد الكل » : confirme toutes les skills maîtrisées des élèves de
+        la classe sans attestation. ?unit=<id> pour se limiter à une unité.
+        """
+        from assessment import teacher as teacher_svc
+        from skills.models import Skill
+
+        classroom = self.get_object()
+        unit_id = request.query_params.get('unit') or request.data.get('unit')
+        skill_ids = None
+        if unit_id:
+            skill_ids = list(Skill.objects.filter(goal__lesson__unit_id=unit_id).values_list('id', flat=True))
+        created = teacher_svc.certify_all(
+            classroom.students.all(), request.user, skill_ids, (request.data.get('note') or '').strip(),
+        )
+        return Response({'classroom': self._brief(classroom), 'unit': unit_id, 'confirmed': created})
