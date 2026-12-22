@@ -280,6 +280,10 @@ class Classroom(models.Model):
         User, blank=True, related_name='classrooms',
         limit_choices_to={'role': User.Role.STUDENT}, verbose_name=_('التلاميذ'),
     )
+    current_week = models.PositiveSmallIntegerField(
+        _('الأسبوع الحالي للقسم'), null=True, blank=True,
+        help_text=_("Semaine où en est la classe (2.3). Vide : semaine du calendrier scolaire."),
+    )
     is_active = models.BooleanField(_('نشط'), default=True)
     created_at = models.DateTimeField(_('تاريخ الإنشاء'), auto_now_add=True)
 

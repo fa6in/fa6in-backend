@@ -454,7 +454,8 @@ class ClassroomViewSet(viewsets.ModelViewSet):
     @staticmethod
     def _brief(classroom):
         return {'id': classroom.id, 'name': classroom.name, 'level': classroom.level_id,
-                'level_name': classroom.level.name, 'school': classroom.school}
+                'level_name': classroom.level.name, 'school': classroom.school,
+                'current_week': classroom.current_week}
 
     def _student_rows(self, classroom):
         from analytics.views import students_progress_rows  # évite un import circulaire
@@ -490,6 +491,28 @@ class ClassroomViewSet(viewsets.ModelViewSet):
             'students': self._student_rows(classroom),
             'overview': classroom_overview(classroom.students.all(), teacher=teacher),
         })
+
+    @action(detail=True, methods=['patch'], url_path='week')
+    def week(self, request, pk=None):
+        """
+        2.3 : l'enseignant indique la semaine où en est sa classe
+        {"current_week": 5} (null = suivre le calendrier scolaire). Sert à
+        proposer le test de rattrapage des élèves arrivés en retard.
+        """
+        classroom = self.get_object()
+        value = request.data.get('current_week')
+        if value in (None, ''):
+            classroom.current_week = None
+        else:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = 0
+            if not 1 <= value <= 52:
+                return Response({'current_week': "Semaine entre 1 et 52."}, status=status.HTTP_400_BAD_REQUEST)
+            classroom.current_week = value
+        classroom.save(update_fields=['current_week'])
+        return Response(self.get_serializer(classroom).data)
 
     @action(detail=True, methods=['post'], url_path='certify-all')
     def certify_all(self, request, pk=None):

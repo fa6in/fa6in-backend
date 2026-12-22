@@ -94,7 +94,7 @@ class TeacherProfileAdmin(admin.ModelAdmin):
 
 @admin.register(Classroom)
 class ClassroomAdmin(admin.ModelAdmin):
-    list_display = ('name', 'level', 'school', 'wilaya', 'is_active')
+    list_display = ('name', 'level', 'current_week', 'school', 'wilaya', 'is_active')
     list_filter = ('level', 'wilaya', 'is_active')
     search_fields = ('name', 'school')
     filter_horizontal = ('teachers', 'students')

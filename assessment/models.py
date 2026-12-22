@@ -302,6 +302,10 @@ class EngineSettings(models.Model):
     reject_reason_min_chars = models.PositiveSmallIntegerField(
         _('أقل طول لسبب الرفض'), default=10, help_text=_('REJECT_REASON_MIN_CHARS'),
     )
+    catchup_threshold = models.DecimalField(
+        _('عتبة الإتقان في الاستدراك'), max_digits=3, decimal_places=2, default=0.70,
+        help_text=_("Mastery requis pour une skill d'un test de rattrapage (élève arrivé en retard)"),
+    )
     updated_at = models.DateTimeField(_('تاريخ التحديث'), auto_now=True)
 
     class Meta:
@@ -314,6 +318,8 @@ class EngineSettings(models.Model):
     def clean(self):
         if not (0 < self.low_threshold < self.high_threshold <= 1):
             raise ValidationError(_("Il faut 0 < low_threshold < high_threshold <= 1."))
+        if not (self.low_threshold < self.catchup_threshold <= self.high_threshold):
+            raise ValidationError({'catchup_threshold': _("Il faut low_threshold < catchup_threshold <= high_threshold.")})
         if self.group_size < self.min_attempts:
             raise ValidationError({'group_size': _("group_size doit être >= min_attempts.")})
 
@@ -613,3 +619,79 @@ class TeacherAlert(models.Model):
 
     def __str__(self):
         return f"{self.code} · {self.student} → {self.teacher}"
+
+
+
+class CatchUpPlan(models.Model):
+    """
+    « اختبار الاستدراك » (spécification 2.4, 2.5, 3.7) : l'enseignant l'envoie
+    à un élève arrivé en retard, avec les skills que sa classe a déjà vues.
+    L'élève les travaille avec le moteur habituel ; seule la maîtrise
+    requise change (EngineSettings.catchup_threshold, 70 % au lieu de 80 %).
+    """
+
+    class Status(models.TextChoices):
+        SENT = 'sent', _('أُرسل')
+        IN_PROGRESS = 'in_progress', _('بدأه')
+        DONE = 'done', _('انتهى')
+        CANCELLED = 'cancelled', _('أُلغي')
+
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='catchup_plans', verbose_name=_('التلميذ'),
+    )
+    teacher = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='sent_catchup_plans', verbose_name=_('المعلم'),
+    )
+    classroom = models.ForeignKey(
+        'users.Classroom', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='catchup_plans', verbose_name=_('القسم'),
+    )
+    class_week = models.PositiveSmallIntegerField(
+        _('أسبوع القسم'), null=True, blank=True, help_text=_('Les skills des leçons avant cette semaine'),
+    )
+    threshold = models.DecimalField(_('عتبة الإتقان'), max_digits=3, decimal_places=2, default=0.70)
+    status = models.CharField(_('الحالة'), max_length=20, choices=Status.choices, default=Status.SENT)
+    note = models.TextField(_('ملاحظة'), blank=True)
+    created_at = models.DateTimeField(_('تاريخ الإرسال'), auto_now_add=True)
+    finished_at = models.DateTimeField(_('تاريخ الانتهاء'), null=True, blank=True)
+
+    class Meta:
+        verbose_name = _('اختبار استدراك')
+        verbose_name_plural = _('اختبارات الاستدراك')
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.student} · {self.get_status_display()}"
+
+
+class CatchUpItem(models.Model):
+    """Une skill de la liste de rattrapage d'un élève (6.1, CatchUpItem)."""
+
+    class Status(models.TextChoices):
+        OPEN = 'open', _('مفتوحة')
+        DONE = 'done', _('أُتقنت')
+        CANCELLED = 'cancelled', _('أُلغيت')
+
+    plan = models.ForeignKey(CatchUpPlan, on_delete=models.CASCADE, related_name='items', verbose_name=_('الاختبار'))
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='catchup_items', verbose_name=_('التلميذ'),
+    )
+    skill = models.ForeignKey(Skill, on_delete=models.CASCADE, related_name='catchup_items', verbose_name=_('المهارة'))
+    priority = models.PositiveSmallIntegerField(_('الترتيب'), default=1)
+    status = models.CharField(_('الحالة'), max_length=20, choices=Status.choices, default=Status.OPEN)
+    mastery = models.DecimalField(_('الإتقان عند الإنهاء'), max_digits=3, decimal_places=2, null=True, blank=True)
+    done_at = models.DateTimeField(_('تاريخ الإتقان'), null=True, blank=True)
+
+    class Meta:
+        verbose_name = _('مهارة استدراك')
+        verbose_name_plural = _('قائمة الاستدراك')
+        ordering = ['plan', 'priority', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['student', 'skill'], condition=models.Q(status='open'), name='unique_open_catchup_item',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.student} / {self.skill.code} : {self.status}"

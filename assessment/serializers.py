@@ -81,7 +81,8 @@ class EngineSettingsSerializer(serializers.ModelSerializer):
         model = EngineSettings
         fields = [
             'low_threshold', 'high_threshold', 'required_correct_streak',
-            'min_attempts', 'group_size', 'max_prereq_depth', 'reject_reason_min_chars', 'updated_at',
+            'min_attempts', 'group_size', 'max_prereq_depth', 'reject_reason_min_chars', 'catchup_threshold',
+            'updated_at',
         ]
         read_only_fields = ['updated_at']
 
@@ -90,6 +91,9 @@ class EngineSettingsSerializer(serializers.ModelSerializer):
         low, high = get('low_threshold'), get('high_threshold')
         if not (0 < low < high <= 1):
             raise serializers.ValidationError("Il faut 0 < low_threshold < high_threshold <= 1.")
+        catch = get('catchup_threshold')
+        if catch is not None and not (low < catch <= high):
+            raise serializers.ValidationError({'catchup_threshold': "Il faut low_threshold < catchup_threshold <= high_threshold."})
         if get('group_size') < get('min_attempts'):
             raise serializers.ValidationError({'group_size': "group_size doit être >= min_attempts."})
         return attrs

@@ -20,10 +20,10 @@ from curriculum.views import IsTeacherOrAdminOrReadOnly
 from skills.models import Skill, Prerequisite, Chunk
 from skills.serializers import ChunkSerializer
 from users.models import User, can_follow_student, students_of_teacher
-from . import decision, engine, path as student_path
+from . import catchup, decision, engine, path as student_path
 from .models import (
     Decision, EngineSettings, Error, ErrorCategory, ExerciseGroup, Intervention, LearningTrace,
-    LogAnswer, PrerequisiteReturn, StudentProgress, TeacherAlert,
+    CatchUpPlan, LogAnswer, PrerequisiteReturn, StudentProgress, TeacherAlert,
 )
 from .serializers import (
     EngineSettingsSerializer, ErrorSerializer, LearningTraceSerializer, LogAnswerSerializer,
@@ -204,7 +204,10 @@ def _session_context(skill, progress):
             'code': skill.code,
             'name': skill.name,
             'skill_type': skill.skill_type,
-            'mastery_threshold': float(settings.high_threshold),
+            'mastery_threshold': (
+                catchup.mastery_threshold(progress.student, skill, settings) if progress is not None
+                else float(settings.high_threshold)
+            ),
             'required_consecutive_correct': settings.required_correct_streak,
         },
         'breadcrumb': {
@@ -664,6 +667,8 @@ class StudentHomeView(APIView):
         return Response({
             'resume': resume,
             'suggestion': suggestion,
+            # Rattrapage : skills que la classe a déjà vues, à maîtriser (>= 70 %).
+            'catch_up': catchup.open_items(student),
             'stats': {
                 'mastered_skills': StudentProgress.objects.filter(
                     student=student, status=StudentProgress.Status.MASTERED,
@@ -928,3 +933,109 @@ class TeacherAlertViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
         elif new_status == TeacherAlert.Status.OPEN:
             closed_at = None
         serializer.save(closed_at=closed_at)
+
+
+
+# ---------------------------------------------------------------------------
+# Rattrapage d'un élève arrivé en retard (« اختبار الاستدراك »)
+# ---------------------------------------------------------------------------
+
+def _catchup_student(request, student_id, teacher_only=False):
+    student = get_object_or_404(User, pk=student_id, role=User.Role.STUDENT)
+    if teacher_only and request.user.role not in (User.Role.TEACHER, User.Role.ADMIN, User.Role.REGIONAL_ADMIN):
+        raise PermissionDenied("Réservé à l'enseignant de l'élève.")
+    _ensure_can_act_for_student(request, student)
+    return student
+
+
+def _catchup_classroom(request, student, classroom_id=None):
+    """Classe de l'élève (et de l'enseignant si c'est un enseignant)."""
+    from users.models import Classroom
+
+    qs = Classroom.objects.filter(students=student, is_active=True)
+    if request.user.role == User.Role.TEACHER:
+        qs = qs.filter(teachers=request.user)
+    if classroom_id:
+        return get_object_or_404(qs, pk=classroom_id)
+    return qs.order_by('id').first()
+
+
+def _catchup_error(error):
+    return Response({'detail': error.message, 'code': error.code}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class CatchUpView(APIView):
+    """
+    GET  /api/students/{id}/catch-up/
+         -> liste de rattrapage ouverte (`items`) et tests envoyés (`plans`)
+    POST /api/students/{id}/catch-up/
+         {"skills": [ids], "classroom": id?, "week": n?, "note": "..."}
+         -> l'enseignant envoie le test de rattrapage (201)
+
+    L'élève travaille ces skills avec le moteur habituel ; la maîtrise
+    requise est EngineSettings.catchup_threshold (70 %).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, student_id):
+        student = _catchup_student(request, student_id)
+        plans = CatchUpPlan.objects.filter(student=student).select_related('teacher', 'classroom')
+        return Response({
+            'student_id': student.id,
+            'threshold': float(EngineSettings.load().catchup_threshold),
+            'items': catchup.open_items(student),
+            'plans': [catchup.plan_payload(plan) for plan in plans],
+        })
+
+    def post(self, request, student_id):
+        student = _catchup_student(request, student_id, teacher_only=True)
+        classroom = _catchup_classroom(request, student, request.data.get('classroom'))
+        week = request.data.get('week') or catchup.class_week(classroom)
+        try:
+            plan = catchup.create_plan(
+                student, request.user, classroom, request.data.get('skills') or [],
+                week=int(week) if week else None, note=request.data.get('note', ''),
+            )
+        except catchup.CatchUpError as error:
+            return _catchup_error(error)
+        return Response(catchup.plan_payload(plan), status=status.HTTP_201_CREATED)
+
+
+class CatchUpProposalView(APIView):
+    """
+    GET /api/students/{id}/catch-up/proposal/?classroom=&week=
+
+    Skills proposées : leçons du niveau de la classe dont la semaine est
+    avant la semaine de la classe (Classroom.current_week, sinon calendrier),
+    non maîtrisées par l'élève. L'enseignant peut en retirer avant l'envoi.
+    """
+    permission_classes = [IsTeacherOrAdmin]
+
+    def get(self, request, student_id):
+        student = _catchup_student(request, student_id, teacher_only=True)
+        classroom = _catchup_classroom(request, student, request.query_params.get('classroom'))
+        week = request.query_params.get('week')
+        week, units, skill_ids = catchup.proposal(student, classroom, int(week) if week else None)
+        return Response({
+            'student_id': student.id,
+            'classroom': {'id': classroom.id, 'name': classroom.name, 'current_week': classroom.current_week}
+            if classroom else None,
+            'week': week,
+            'threshold': float(EngineSettings.load().catchup_threshold),
+            'skills_count': len(skill_ids),
+            'units': units,
+        })
+
+
+class CatchUpPlanView(APIView):
+    """DELETE /api/students/{id}/catch-up/{plan_id}/ : l'enseignant annule le test."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def delete(self, request, student_id, plan_id):
+        student = _catchup_student(request, student_id, teacher_only=True)
+        plan = get_object_or_404(CatchUpPlan, pk=plan_id, student=student)
+        try:
+            catchup.cancel_plan(plan)
+        except catchup.CatchUpError as error:
+            return _catchup_error(error)
+        return Response(catchup.plan_payload(plan))

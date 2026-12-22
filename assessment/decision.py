@@ -416,7 +416,11 @@ def skip_prerequisite(student, skill):
 # ---------------------------------------------------------------------------
 
 def evaluate_and_decide(progress, group):
-    settings = EngineSettings.load()
+    from . import catchup  # évite un import circulaire
+
+    # Rattrapage (élève arrivé en retard) : même moteur, maîtrise requise
+    # EngineSettings.catchup_threshold au lieu de high_threshold.
+    settings = catchup.settings_for(progress, EngineSettings.load())
     result = evaluate_group(group, settings)
     outcome = {'result': result, 'decision': None, 'new_intervention': None, 'prerequisite_return': None}
 
@@ -495,6 +499,7 @@ def evaluate_and_decide(progress, group):
             _complete_return(pending, result.mastery)
 
     trace.record_evaluation(group, result, decision, intervention)
+    catchup.on_evaluation(progress, decision, result.mastery)
     outcome.update(decision=decision, new_intervention=intervention, prerequisite_return=ret)
     return outcome
 

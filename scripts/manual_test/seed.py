@@ -18,7 +18,8 @@ django.setup()
 from django.db.models import Count, Q  # noqa: E402
 from assessment import path as student_path  # noqa: E402
 from assessment.models import (  # noqa: E402
-    ExerciseGroup, Intervention, LearningTrace, LogAnswer, PrerequisiteReturn, StudentProgress,
+    CatchUpPlan, ExerciseGroup, Intervention, LearningTrace, LogAnswer, PrerequisiteReturn, StudentProgress,
+    SkillCertification, TeacherAlert,
 )
 from curriculum.models import Level  # noqa: E402
 from skills.models import Prerequisite, Skill  # noqa: E402
@@ -50,6 +51,9 @@ def reset_student(u):
     Intervention.objects.filter(student=u).delete()
     StudentProgress.objects.filter(student=u).delete()
     ExerciseGroup.objects.filter(student=u).delete()
+    CatchUpPlan.objects.filter(student=u).delete()  # avec ses CatchUpItem
+    SkillCertification.objects.filter(student=u).delete()
+    TeacherAlert.objects.filter(student=u).delete()
     LogAnswer.objects.filter(student=u)._raw_delete(LogAnswer.objects.db)  # append-only : contourné pour les comptes de test
 
 
@@ -65,7 +69,7 @@ def main():
     other = user('prof_autre', User.Role.TEACHER)
 
     classroom, _ = Classroom.objects.update_or_create(
-        name=f'{PREFIX}1A', defaults={'level': level, 'school': 'مدرسة الاختبار', 'is_active': True},
+        name=f'{PREFIX}1A', defaults={'level': level, 'school': 'مدرسة الاختبار', 'is_active': True, 'current_week': None},
     )
     classroom.teachers.set([teacher])
     classroom.students.set(students)

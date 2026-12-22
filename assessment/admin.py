@@ -6,7 +6,7 @@ from django.contrib import admin
 
 from .models import (
     EngineSettings, Error, ExerciseGroup, Intervention, LearningTrace, LogAnswer,
-    PrerequisiteReturn, SkillCertification, StudentProgress, TeacherAlert,
+    CatchUpItem, CatchUpPlan, PrerequisiteReturn, SkillCertification, StudentProgress, TeacherAlert,
 )
 
 
@@ -119,3 +119,28 @@ class TeacherAlertAdmin(admin.ModelAdmin):
     list_filter = ('code', 'status')
     search_fields = ('student__username', 'teacher__username', 'skill__code')
     raw_id_fields = ('teacher', 'student', 'skill')
+
+
+class CatchUpItemInline(admin.TabularInline):
+    model = CatchUpItem
+    extra = 0
+    fields = ('priority', 'skill', 'status', 'mastery', 'done_at')
+    raw_id_fields = ('skill',)
+    readonly_fields = ('done_at',)
+
+
+@admin.register(CatchUpPlan)
+class CatchUpPlanAdmin(admin.ModelAdmin):
+    list_display = ('created_at', 'student', 'teacher', 'classroom', 'class_week', 'threshold', 'status')
+    list_filter = ('status',)
+    search_fields = ('student__username', 'teacher__username')
+    raw_id_fields = ('student', 'teacher', 'classroom')
+    inlines = [CatchUpItemInline]
+
+    def save_formset(self, request, form, formset, change):
+        for item in formset.save(commit=False):
+            item.student_id = form.instance.student_id
+            item.save()
+        formset.save_m2m()
+        for obj in formset.deleted_objects:
+            obj.delete()

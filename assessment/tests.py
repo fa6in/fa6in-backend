@@ -707,6 +707,74 @@ class FatinFlowTestCase(APITestCase):
         self.assertEqual(self.client.get(self.url('student-learning-trace')).status_code, 403)
         self.assertEqual(self.client.get(reverse('teacher-dashboard-overview')).data['total_students'], 0)
 
+    # ---- Rattrapage d'un élève arrivé en retard (« اختبار الاستدراك ») ----
+
+    def test_catchup_proposal_by_class_week_and_sending(self):
+        from .models import CatchUpItem
+        for lesson, week in ((self.l1, 1), (self.l2, 2), (self.l3, 3)):
+            lesson.week = week
+            lesson.save()
+        self.master(self.s_concept)
+        self.client.force_authenticate(self.teacher)
+
+        # La classe en est à la semaine 3 : semaines 1 et 2 à rattraper.
+        r = self.client.patch(reverse('classroom-week', kwargs={'pk': self.classroom.id}), {'current_week': 3}, format='json')
+        self.assertEqual((r.status_code, r.data['current_week']), (200, 3))
+        data = self.client.get(self.url('student-catch-up-proposal')).data
+        proposed = [sk['id'] for u in data['units'] for sk in u['skills']]
+        self.assertEqual(data['week'], 3)
+        self.assertEqual(data['threshold'], 0.7)
+        self.assertEqual(proposed, [self.s_repr.id, self.s_add_same.id, self.s_add_diff.id])  # s_concept maîtrisée, s_mult semaine 3
+
+        r = self.client.post(self.url('student-catch-up'), {'skills': proposed}, format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual((r.data['status'], r.data['progress'], r.data['class_week']), ('sent', {'done': 0, 'total': 3}, 3))
+        r = self.client.post(self.url('student-catch-up'), {'skills': proposed}, format='json')
+        self.assertEqual(r.data['code'], 'nothing_to_catch_up')
+        self.assertEqual(CatchUpItem.objects.filter(student=self.student, status='open').count(), 3)
+
+        # L'élève voit sa liste de rattrapage sur son accueil.
+        self.client.force_authenticate(self.student)
+        home = self.client.get(self.url('student-home')).data
+        self.assertEqual([i['skill']['id'] for i in home['catch_up']], proposed)
+        self.assertEqual(self.client.post(self.url('student-catch-up'), {'skills': proposed}, format='json').status_code, 403)
+
+        # Un autre enseignant : 403.
+        self.client.force_authenticate(make_user('salem', User.Role.TEACHER))
+        self.assertEqual(self.client.get(self.url('student-catch-up-proposal')).status_code, 403)
+
+    def test_catchup_skill_mastered_at_70_percent_then_alert(self):
+        from .models import CatchUpPlan, TeacherAlert
+        settings = EngineSettings.load()
+        settings.group_size = settings.min_attempts = 4
+        settings.save()
+        self.exercises(self.s_concept, ['concept'] * 8)
+        self.exercises(self.s_repr, ['concept'] * 8)
+        self.client.force_authenticate(self.teacher)
+        plan_id = self.client.post(self.url('student-catch-up'), {'skills': [self.s_concept.id]}, format='json').data['id']
+
+        # 3/4 = 75 % et 3 justes de suite : maîtrisée en rattrapage (seuil 70 %)...
+        self.start(self.s_concept)
+        self.assertEqual(self.nxt(self.s_concept)['session']['skill']['mastery_threshold'], 0.7)
+        last = self.play(self.s_concept, [False, True, True, True])[1][-1]
+        self.assertTrue(last['mastered_now'], last.get('decision'))
+        # ... mais pas une skill normale (seuil 80 %).
+        self.start(self.s_repr)
+        last = self.play(self.s_repr, [False, True, True, True])[1][-1]
+        self.assertFalse(last['mastered_now'])
+
+        plan = CatchUpPlan.objects.get(pk=plan_id)
+        self.assertEqual(plan.status, 'done')
+        self.assertIsNotNone(plan.finished_at)
+        self.assertTrue(TeacherAlert.objects.filter(teacher=self.teacher, student=self.student, code='PLACEMENT_DONE').exists())
+
+    def test_catchup_cancel(self):
+        self.client.force_authenticate(self.teacher)
+        plan = self.client.post(self.url('student-catch-up'), {'skills': [self.s_concept.id, self.s_repr.id]}, format='json').data
+        r = self.client.delete(self.url('student-catch-up-plan', plan_id=plan['id']))
+        self.assertEqual(r.data['status'], 'cancelled')
+        self.assertEqual(self.client.get(self.url('student-catch-up')).data['items'], [])
+
     def test_admin_attention_and_wilaya_reports(self):
         admin = make_user('boss', User.Role.ADMIN)
         self.client.force_authenticate(admin)

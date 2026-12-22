@@ -86,6 +86,8 @@ urlpatterns = [
          name='classroom-students'),
     path('classrooms/<int:pk>/dashboard/', ClassroomViewSet.as_view({'get': 'dashboard'}),
          name='classroom-dashboard'),
+    path('classrooms/<int:pk>/week/', ClassroomViewSet.as_view({'patch': 'week'}),
+         name='classroom-week'),
     path('classrooms/<int:pk>/certify-all/', ClassroomViewSet.as_view({'post': 'certify_all'}),
          name='classroom-certify-all'),
     path('classrooms/<int:pk>/add-students/', ClassroomViewSet.as_view({'post': 'add_students'}),

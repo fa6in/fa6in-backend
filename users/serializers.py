@@ -206,17 +206,24 @@ class ClassroomSerializer(serializers.ModelSerializer):
     )
     students_count = serializers.SerializerMethodField()
     open_alerts = serializers.SerializerMethodField()
+    calendar_week = serializers.SerializerMethodField()
 
     class Meta:
         model = Classroom
         fields = [
             'id', 'name', 'level', 'level_name', 'school', 'wilaya', 'wilaya_name',
-            'teachers', 'students', 'students_count', 'open_alerts', 'is_active', 'created_at',
+            'teachers', 'students', 'students_count', 'open_alerts', 'current_week', 'calendar_week',
+            'is_active', 'created_at',
         ]
         read_only_fields = ['created_at']
 
     def get_students_count(self, obj):
         return obj.students.count()
+
+    def get_calendar_week(self, obj):
+        """Semaine du calendrier scolaire, proposée quand current_week est vide (2.3)."""
+        from curriculum.models import AcademicYear
+        return AcademicYear.current_week()
 
     def get_open_alerts(self, obj):
         """3.1 : alertes ouvertes de l'enseignant connecté pour les élèves de la classe."""
