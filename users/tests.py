@@ -39,3 +39,124 @@ class TeacherLevelsTests(APITestCase):
         r = self.client.patch(f'/api/auth/users/{teacher.id}/', {'levels': [self.l4.id, self.l5.id]}, format='json')
         self.assertEqual(r.status_code, 200, r.data)
         self.assertEqual(len(r.data['teacher_profile']['levels']), 2)
+
+
+class TeacherStudentsAndClassroomRulesTests(APITestCase):
+    """
+    L'enseignant crée ses élèves ; un élève n'a qu'une classe et prend la
+    wilaya et le niveau de sa classe ; transfert entre ses classes, ou par l'admin.
+    """
+
+    def setUp(self):
+        from .models import Classroom, Wilaya
+        stage = Stage.objects.create(name='الابتدائي', code='PRIM', order_index=1)
+        self.l4 = Level.objects.create(stage=stage, name='الرابعة', code='PRIM-4', order_index=4)
+        self.l5 = Level.objects.create(stage=stage, name='الخامسة', code='PRIM-5', order_index=5)
+        self.nkc = Wilaya.objects.create(code=1, name='نواكشوط')
+        self.nouadhibou = Wilaya.objects.create(code=2, name='نواذيبو')
+        mk = lambda name, role: User.objects.create_user(username=name, email=f'{name}@x.mr', password='x', role=role)
+        self.teacher = mk('sarah', User.Role.TEACHER)
+        self.other_teacher = mk('salem', User.Role.TEACHER)
+        self.admin = mk('boss', User.Role.ADMIN)
+        self.a5 = Classroom.objects.create(name='5A', level=self.l5, wilaya=self.nkc, school='مدرسة النور')
+        self.b4 = Classroom.objects.create(name='4B', level=self.l4, wilaya=self.nkc)
+        self.c5 = Classroom.objects.create(name='5C', level=self.l5, wilaya=self.nouadhibou)
+        self.a5.teachers.add(self.teacher)
+        self.b4.teachers.add(self.teacher)
+        self.c5.teachers.add(self.other_teacher)
+
+    def create(self, classroom, rows):
+        return self.client.post(reverse('classroom-create-students', kwargs={'pk': classroom.id}),
+                                {'students': rows}, format='json')
+
+    def test_teacher_creates_students_in_class_wilaya_and_level(self):
+        self.client.force_authenticate(self.teacher)
+        r = self.create(self.a5, [
+            {'first_name': 'فاطمة', 'username': 'fatma1', 'password': 'Ecole-2026!'},
+            {'first_name': 'أحمد', 'username': 'ahmed1', 'password': 'Ecole-2026!', 'email': 'ahmed1@mail.mr'},
+        ])
+        self.assertEqual(r.status_code, 201, r.data)
+        fatma = User.objects.get(username='fatma1')
+        self.assertEqual((fatma.role, fatma.wilaya_id, fatma.school), ('student', self.nkc.id, 'مدرسة النور'))
+        self.assertEqual(fatma.email, 'fatma1@eleves.fatin.local')
+        self.assertEqual(fatma.student_profile.level_id, self.l5.id)
+        self.assertEqual(list(fatma.classrooms.values_list('name', flat=True)), ['5A'])
+        self.assertTrue(fatma.check_password('Ecole-2026!'))
+
+        # Tout ou rien : un nom déjà pris -> 400 et aucun compte créé.
+        r = self.create(self.a5, [{'first_name': 'x', 'username': 'new1', 'password': 'Ecole-2026!'},
+                                  {'first_name': 'y', 'username': 'fatma1', 'password': 'Ecole-2026!'}])
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse(User.objects.filter(username='new1').exists())
+        # Pas dans la classe d'un autre enseignant.
+        self.assertEqual(self.create(self.c5, [{'first_name': 'z', 'username': 'z1', 'password': 'Ecole-2026!'}]).status_code, 404)
+
+    def test_one_classroom_transfer_between_own_classes_or_by_admin(self):
+        self.client.force_authenticate(self.teacher)
+        self.create(self.a5, [{'first_name': 'فاطمة', 'username': 'fatma1', 'password': 'Ecole-2026!'}])
+        fatma = User.objects.get(username='fatma1')
+
+        # Transfert entre ses classes : quitte 5A, prend le niveau de 4B.
+        r = self.client.post(reverse('classroom-add-students', kwargs={'pk': self.b4.id}), {'students': [fatma.id]}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(list(fatma.classrooms.values_list('name', flat=True)), ['4B'])
+        fatma.refresh_from_db()
+        self.assertEqual(fatma.student_profile.level_id, self.l4.id)
+
+        # L'autre enseignant ne peut pas le prendre dans sa classe.
+        self.client.force_authenticate(self.other_teacher)
+        r = self.client.post(reverse('classroom-add-students', kwargs={'pk': self.c5.id}), {'students': [fatma.id]}, format='json')
+        self.assertEqual(r.status_code, 403)
+
+        # L'admin le transfère dans une autre wilaya : nouvelle wilaya, une seule classe.
+        self.client.force_authenticate(self.admin)
+        r = self.client.post(reverse('classroom-add-students', kwargs={'pk': self.c5.id}), {'students': [fatma.id]}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        fatma.refresh_from_db()
+        self.assertEqual(list(fatma.classrooms.values_list('name', flat=True)), ['5C'])
+        self.assertEqual((fatma.wilaya_id, fatma.student_profile.level_id), (self.nouadhibou.id, self.l5.id))
+
+        # Sa wilaya ne se change pas à part : il faut changer de classe.
+        r = self.client.patch(f'/api/auth/users/{fatma.id}/', {'wilaya': self.nkc.id}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('wilaya', r.data)
+
+    def test_admin_m2m_also_keeps_one_classroom(self):
+        student = User.objects.create_user(username='s1', email='s1@x.mr', password='x', role=User.Role.STUDENT)
+        self.a5.students.add(student)
+        self.c5.students.add(student)  # ex. depuis l'admin Django
+        self.assertEqual(list(student.classrooms.values_list('name', flat=True)), ['5C'])
+        student.refresh_from_db()
+        self.assertEqual(student.wilaya_id, self.nouadhibou.id)
+
+    def test_one_teacher_per_classroom(self):
+        from django.core.exceptions import ValidationError
+        from .admin import ClassroomAdminForm
+        # Ni par le code, ni par l'API, ni par l'admin : un seul enseignant.
+        from django.db import transaction
+        with self.assertRaises(ValidationError), transaction.atomic():
+            self.a5.teachers.add(self.other_teacher)
+        with self.assertRaises(ValidationError), transaction.atomic():
+            self.other_teacher.teaching_classrooms.add(self.a5)
+        self.assertEqual(list(self.a5.teachers.values_list('username', flat=True)), ['sarah'])
+
+        self.client.force_authenticate(self.admin)
+        r = self.client.patch(f'/api/auth/classrooms/{self.a5.id}/',
+                              {'teachers': [self.teacher.id, self.other_teacher.id]}, format='json')
+        self.assertEqual(r.status_code, 400)
+        r = self.client.patch(f'/api/auth/classrooms/{self.a5.id}/', {'teachers': [self.other_teacher.id]}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)  # changer d'enseignant : possible
+
+        form = ClassroomAdminForm(data={'name': '5A', 'level': self.l5.id, 'is_active': True,
+                                        'teachers': [self.teacher.id, self.other_teacher.id]}, instance=self.a5)
+        self.assertFalse(form.is_valid())
+        self.assertIn('teachers', form.errors)
+
+        # Un élève a donc un seul enseignant.
+        from .models import students_of_teacher
+        student = User.objects.create_user(username='s9', email='s9@x.mr', password='x', role=User.Role.STUDENT)
+        self.b4.students.add(student)
+        self.a5.students.add(student)
+        teachers = User.objects.filter(teaching_classrooms__students=student).distinct()
+        self.assertEqual(list(teachers.values_list('username', flat=True)), ['salem'])
+        self.assertNotIn(student, students_of_teacher(self.teacher))

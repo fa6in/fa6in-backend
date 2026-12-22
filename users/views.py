@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
 from django.contrib.auth import authenticate
+from django.db import transaction
 
 import logging
 
@@ -433,15 +434,64 @@ class ClassroomViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Seuls les administrateurs peuvent créer, modifier ou supprimer une classe.")
 
     def _change_students(self, request, add):
+        from .classrooms import can_place
+
         classroom = self.get_object()  # un enseignant n'atteint que ses classes
         body = ClassroomStudentsSerializer(data=request.data)
         body.is_valid(raise_exception=True)
         students = body.validated_data['students']
         if add:
+            # Un élève n'a qu'une classe : l'ajouter ici le retire de l'autre
+            # (transfert). Depuis la classe d'un autre enseignant : admin seulement.
+            refused = [s.username for s in students if not can_place(request.user, s, classroom)]
+            if refused:
+                raise PermissionDenied(
+                    "Élève dans la classe d'un autre enseignant : seul l'administrateur peut le transférer "
+                    f"({', '.join(refused)})."
+                )
             classroom.students.add(*students)
         else:
             classroom.students.remove(*students)
         return Response(ClassroomSerializer(classroom).data)
+
+    @action(detail=True, methods=['post'], url_path='create-students')
+    def create_students(self, request, pk=None):
+        """
+        POST /api/auth/classrooms/{id}/create-students/
+        {"students": [{"first_name", "last_name", "username", "password", "email"?}, ...]}
+
+        L'enseignant crée les comptes de ses élèves : ils entrent directement
+        dans cette classe et prennent sa wilaya, son niveau et son école.
+        Sans email, un email interne est attribué. Tout ou rien.
+        """
+        from .classrooms import internal_email
+        from .serializers import TeacherStudentsCreateSerializer
+
+        classroom = self.get_object()
+        body = TeacherStudentsCreateSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        created = []
+        with transaction.atomic():
+            for row in body.validated_data['students']:
+                student = User(
+                    username=row['username'], first_name=row['first_name'].strip(),
+                    last_name=row['last_name'].strip(), email=row['email'] or internal_email(row['username']),
+                    phone_number=row['phone_number'], role=User.Role.STUDENT,
+                    wilaya_id=classroom.wilaya_id, school=classroom.school,
+                )
+                student.set_password(row['password'])
+                student.save()
+                StudentProfile.objects.get_or_create(user=student, defaults={'level': classroom.level})
+                created.append(student)
+            classroom.students.add(*created)
+        return Response({
+            'classroom': self._brief(classroom),
+            'created': [
+                {'id': s.id, 'username': s.username, 'first_name': s.first_name, 'last_name': s.last_name,
+                 'email': s.email, 'wilaya': s.wilaya_id}
+                for s in created
+            ],
+        }, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'], url_path='add-students')
     def add_students(self, request, pk=None):

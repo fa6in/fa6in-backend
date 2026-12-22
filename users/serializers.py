@@ -60,6 +60,17 @@ class UserSerializer(serializers.ModelSerializer):
         # le rôle 'admin' via /auth/profile/.
         read_only_fields = ['id', 'date_joined', 'last_login', 'is_active', 'role']
 
+    def validate_wilaya(self, value):
+        """La wilaya d'un élève est celle de sa classe : on change de classe, pas de wilaya."""
+        student = self.instance
+        if student is not None and student.role == User.Role.STUDENT:
+            classroom = Classroom.objects.filter(students=student).exclude(wilaya=None).first()
+            if classroom is not None and value is not None and value.pk != classroom.wilaya_id:
+                raise serializers.ValidationError(
+                    "La wilaya d'un élève est celle de sa classe : changez-le de classe pour changer de wilaya."
+                )
+        return value
+
 
 class AdminUserUpdateSerializer(UserSerializer):
     """Mise à jour d'un compte par un administrateur (rôle, activation, niveaux enseignés)."""
@@ -225,6 +236,11 @@ class ClassroomSerializer(serializers.ModelSerializer):
         from curriculum.models import AcademicYear
         return AcademicYear.current_week()
 
+    def validate_teachers(self, value):
+        if len(value) > 1:
+            raise serializers.ValidationError("Une classe n'a qu'un seul enseignant.")
+        return value
+
     def get_open_alerts(self, obj):
         """3.1 : alertes ouvertes de l'enseignant connecté pour les élèves de la classe."""
         from assessment.models import TeacherAlert
@@ -241,3 +257,40 @@ class ClassroomStudentsSerializer(serializers.Serializer):
     students = serializers.PrimaryKeyRelatedField(
         many=True, queryset=User.objects.filter(role=User.Role.STUDENT),
     )
+
+
+
+class TeacherStudentCreateSerializer(serializers.Serializer):
+    """Un élève créé par son enseignant (email facultatif)."""
+    first_name = serializers.CharField(max_length=150)
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    username = serializers.CharField(max_length=150)
+    password = serializers.CharField(write_only=True, validators=[validate_password])
+    email = serializers.EmailField(required=False, allow_blank=True, default='')
+    phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
+
+    def validate_username(self, value):
+        value = value.strip()
+        if User.objects.filter(username__iexact=value).exists():
+            raise serializers.ValidationError("Ce nom d'utilisateur existe déjà.")
+        return value
+
+    def validate_email(self, value):
+        value = (value or '').strip()
+        if value and User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError("Cet email est déjà utilisé.")
+        return value
+
+
+class TeacherStudentsCreateSerializer(serializers.Serializer):
+    """Corps de create-students : {"students": [{...}, ...]}."""
+    students = TeacherStudentCreateSerializer(many=True, allow_empty=False)
+
+    def validate_students(self, rows):
+        names = [r['username'].lower() for r in rows]
+        emails = [r['email'].lower() for r in rows if r['email']]
+        if len(set(names)) != len(names):
+            raise serializers.ValidationError("Le même nom d'utilisateur apparaît deux fois.")
+        if len(set(emails)) != len(emails):
+            raise serializers.ValidationError("Le même email apparaît deux fois.")
+        return rows
