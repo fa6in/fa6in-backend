@@ -419,7 +419,7 @@ class ClassroomViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'school']
 
     def get_queryset(self):
-        qs = Classroom.objects.select_related('level', 'wilaya').prefetch_related('teachers', 'students')
+        qs = Classroom.objects.select_related('level__stage', 'wilaya').prefetch_related('teachers', 'students')
         if self.request.user.role == User.Role.TEACHER:
             qs = qs.filter(teachers=self.request.user)
         return qs
@@ -458,18 +458,21 @@ class ClassroomViewSet(viewsets.ModelViewSet):
     def create_students(self, request, pk=None):
         """
         POST /api/auth/classrooms/{id}/create-students/
-        {"students": [{"first_name", "last_name", "username", "password", "email"?}, ...]}
+        {"stage": id, "level": id,
+         "students": [{"first_name", "last_name", "username", "password", "email"?}, ...]}
 
         L'enseignant crée les comptes de ses élèves : ils entrent directement
-        dans cette classe et prennent sa wilaya, son niveau et son école.
+        dans cette classe et prennent sa wilaya et son école. L'étape et le
+        niveau sont obligatoires et doivent être ceux de la classe.
         Sans email, un email interne est attribué. Tout ou rien.
         """
         from .classrooms import internal_email
         from .serializers import TeacherStudentsCreateSerializer
 
         classroom = self.get_object()
-        body = TeacherStudentsCreateSerializer(data=request.data)
+        body = TeacherStudentsCreateSerializer(data=request.data, context={'classroom': classroom})
         body.is_valid(raise_exception=True)
+        level = body.validated_data['level']
         created = []
         with transaction.atomic():
             for row in body.validated_data['students']:
@@ -481,14 +484,16 @@ class ClassroomViewSet(viewsets.ModelViewSet):
                 )
                 student.set_password(row['password'])
                 student.save()
-                StudentProfile.objects.get_or_create(user=student, defaults={'level': classroom.level})
+                StudentProfile.objects.get_or_create(user=student, defaults={'level': level})
                 created.append(student)
             classroom.students.add(*created)
         return Response({
             'classroom': self._brief(classroom),
             'created': [
                 {'id': s.id, 'username': s.username, 'first_name': s.first_name, 'last_name': s.last_name,
-                 'email': s.email, 'wilaya': s.wilaya_id}
+                 'email': s.email, 'wilaya': s.wilaya_id,
+                 'stage': level.stage_id, 'stage_name': level.stage.name,
+                 'level': level.id, 'level_name': level.name}
                 for s in created
             ],
         }, status=status.HTTP_201_CREATED)
@@ -504,7 +509,8 @@ class ClassroomViewSet(viewsets.ModelViewSet):
     @staticmethod
     def _brief(classroom):
         return {'id': classroom.id, 'name': classroom.name, 'level': classroom.level_id,
-                'level_name': classroom.level.name, 'school': classroom.school,
+                'level_name': classroom.level.name, 'stage': classroom.level.stage_id,
+                'stage_name': classroom.level.stage.name, 'school': classroom.school,
                 'current_week': classroom.current_week}
 
     def _student_rows(self, classroom):

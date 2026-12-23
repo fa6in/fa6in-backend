@@ -5,7 +5,7 @@ users/serializers.py
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
-from curriculum.models import Level
+from curriculum.models import Level, Stage
 from .models import Classroom, User, Wilaya, StudentProfile, TeacherProfile
 
 
@@ -208,6 +208,8 @@ class ResetPasswordSerializer(serializers.Serializer):
 
 class ClassroomSerializer(serializers.ModelSerializer):
     level_name = serializers.CharField(source='level.name', read_only=True)
+    stage = serializers.IntegerField(source='level.stage_id', read_only=True)
+    stage_name = serializers.CharField(source='level.stage.name', read_only=True)
     wilaya_name = serializers.CharField(source='wilaya.name', read_only=True, default=None)
     teachers = serializers.PrimaryKeyRelatedField(
         many=True, required=False, queryset=User.objects.filter(role=User.Role.TEACHER),
@@ -222,7 +224,7 @@ class ClassroomSerializer(serializers.ModelSerializer):
     class Meta:
         model = Classroom
         fields = [
-            'id', 'name', 'level', 'level_name', 'school', 'wilaya', 'wilaya_name',
+            'id', 'name', 'stage', 'stage_name', 'level', 'level_name', 'school', 'wilaya', 'wilaya_name',
             'teachers', 'students', 'students_count', 'open_alerts', 'current_week', 'calendar_week',
             'is_active', 'created_at',
         ]
@@ -283,8 +285,25 @@ class TeacherStudentCreateSerializer(serializers.Serializer):
 
 
 class TeacherStudentsCreateSerializer(serializers.Serializer):
-    """Corps de create-students : {"students": [{...}, ...]}."""
+    """
+    Corps de create-students : {"stage": id, "level": id, "students": [{...}, ...]}.
+
+    L'étape et le niveau sont obligatoires : les leçons dépendent du niveau,
+    et un même nom de niveau peut exister dans plusieurs étapes. Le niveau
+    doit appartenir à l'étape et être celui de la classe (context['classroom']).
+    """
+    stage = serializers.PrimaryKeyRelatedField(queryset=Stage.objects.all())
+    level = serializers.PrimaryKeyRelatedField(queryset=Level.objects.select_related('stage'))
     students = TeacherStudentCreateSerializer(many=True, allow_empty=False)
+
+    def validate(self, attrs):
+        stage, level = attrs['stage'], attrs['level']
+        if level.stage_id != stage.id:
+            raise serializers.ValidationError({'level': ["Ce niveau n'appartient pas à cette étape."]})
+        classroom = self.context.get('classroom')
+        if classroom is not None and level.id != classroom.level_id:
+            raise serializers.ValidationError({'level': ["Ce niveau n'est pas celui de la classe."]})
+        return attrs
 
     def validate_students(self, rows):
         names = [r['username'].lower() for r in rows]

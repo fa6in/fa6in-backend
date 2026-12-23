@@ -65,9 +65,37 @@ class TeacherStudentsAndClassroomRulesTests(APITestCase):
         self.b4.teachers.add(self.teacher)
         self.c5.teachers.add(self.other_teacher)
 
-    def create(self, classroom, rows):
+    def create(self, classroom, rows, **extra):
+        body = {'stage': classroom.level.stage_id, 'level': classroom.level_id, 'students': rows, **extra}
         return self.client.post(reverse('classroom-create-students', kwargs={'pk': classroom.id}),
-                                {'students': rows}, format='json')
+                                body, format='json')
+
+    def test_create_students_requires_stage_and_level_of_the_class(self):
+        self.client.force_authenticate(self.teacher)
+        row = [{'first_name': 'x', 'username': 'lv1', 'password': 'Ecole-2026!'}]
+        url = reverse('classroom-create-students', kwargs={'pk': self.a5.id})
+        # Étape et niveau obligatoires.
+        r = self.client.post(url, {'students': row}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('stage', r.data)
+        self.assertIn('level', r.data)
+        # Niveau d'une autre étape.
+        other_stage = Stage.objects.create(name='الإعدادي', code='COL', order_index=2)
+        col1 = Level.objects.create(stage=other_stage, name='الأولى إعدادي', code='COL-1', order_index=1)
+        r = self.create(self.a5, row, level=col1.id)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("étape", str(r.data['level']))
+        # Niveau de la bonne étape mais pas celui de la classe.
+        r = self.create(self.a5, row, level=self.l4.id)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("classe", str(r.data['level']))
+        self.assertFalse(User.objects.filter(username='lv1').exists())
+        # Bon couple : créé, niveau et étape dans la réponse.
+        r = self.create(self.a5, row)
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual((r.data['created'][0]['level'], r.data['created'][0]['stage']),
+                         (self.l5.id, self.l5.stage_id))
+        self.assertEqual(r.data['classroom']['stage_name'], 'الابتدائي')
 
     def test_teacher_creates_students_in_class_wilaya_and_level(self):
         self.client.force_authenticate(self.teacher)
