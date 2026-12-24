@@ -188,3 +188,87 @@ class TeacherStudentsAndClassroomRulesTests(APITestCase):
         teachers = User.objects.filter(teaching_classrooms__students=student).distinct()
         self.assertEqual(list(teachers.values_list('username', flat=True)), ['salem'])
         self.assertNotIn(student, students_of_teacher(self.teacher))
+
+
+class TeacherCreatesOwnClassroomTests(APITestCase):
+    """L'enseignant crée, modifie et supprime sa propre classe."""
+
+    def setUp(self):
+        from .models import Wilaya
+        stage = Stage.objects.create(name='الابتدائي', code='PRIM', order_index=1)
+        self.l4 = Level.objects.create(stage=stage, name='الرابعة', code='PRIM-4', order_index=4)
+        self.l5 = Level.objects.create(stage=stage, name='الخامسة', code='PRIM-5', order_index=5)
+        self.atar = Wilaya.objects.create(code=3, name='أطار')
+        self.teacher = User.objects.create_user(username='sarah', email='sarah@x.mr', password='x',
+                                                role=User.Role.TEACHER, wilaya=self.atar, school='مدرسة النور')
+        self.other = User.objects.create_user(username='salem', email='salem@x.mr', password='x',
+                                              role=User.Role.TEACHER)
+        self.url = reverse('classroom-list')
+
+    def create(self, **body):
+        self.client.force_authenticate(self.teacher)
+        return self.client.post(self.url, {'name': '5A', 'level': self.l5.id, **body}, format='json')
+
+    def test_teacher_creates_class_and_is_its_only_teacher(self):
+        r = self.create(teachers=[self.other.id], wilaya=None)
+        self.assertEqual(r.status_code, 201, r.data)
+        from .models import Classroom
+        classroom = Classroom.objects.get(pk=r.data['id'])
+        # Seul enseignant (teachers envoyé ignoré), wilaya et école de l'enseignant.
+        self.assertEqual(list(classroom.teachers.all()), [self.teacher])
+        self.assertEqual((classroom.wilaya, classroom.school), (self.atar, 'مدرسة النور'))
+        self.assertEqual((r.data['stage_name'], r.data['level_name']), ('الابتدائي', 'الخامسة'))
+        # Le niveau rejoint ses niveaux enseignés ; la classe apparaît dans sa liste.
+        self.assertIn(self.l5, self.teacher.teacher_profile.levels.all())
+        rows = self.client.get(self.url).data
+        rows = rows['results'] if isinstance(rows, dict) else rows
+        self.assertEqual([row['id'] for row in rows], [classroom.id])
+        # Il peut y créer ses élèves tout de suite.
+        r = self.client.post(reverse('classroom-create-students', kwargs={'pk': classroom.id}), {
+            'stage': self.l5.stage_id, 'level': self.l5.id,
+            'students': [{'first_name': 'علي', 'username': 'ali5a', 'password': 'Ecole-2026!'}],
+        }, format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(User.objects.get(username='ali5a').wilaya, self.atar)
+        # L'autre enseignant ne la voit pas.
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(reverse('classroom-detail', kwargs={'pk': classroom.id})).status_code, 404)
+
+    def test_rules_on_name_and_levels(self):
+        self.assertEqual(self.create().status_code, 201)
+        r = self.create(name=' 5a ')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('déjà une classe', str(r.data['name']))
+        self.assertEqual(self.create(name='').status_code, 400)
+        # Ses niveaux sont maintenant [5e] : une classe de 4e est refusée tant qu'il ne l'ajoute pas.
+        r = self.create(name='4A', level=self.l4.id)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('niveaux que vous enseignez', str(r.data['level']))
+        self.teacher.teacher_profile.levels.add(self.l4)
+        self.assertEqual(self.create(name='4A', level=self.l4.id).status_code, 201)
+
+    def test_update_and_delete_own_class(self):
+        from .models import Classroom
+        classroom_id = self.create().data['id']
+        detail = reverse('classroom-detail', kwargs={'pk': classroom_id})
+        self.teacher.teacher_profile.levels.add(self.l4)
+        r = self.client.patch(detail, {'name': '5A bis', 'school': 'مدرسة الأمل', 'level': self.l4.id}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual((r.data['name'], r.data['school'], r.data['level']), ('5A bis', 'مدرسة الأمل', self.l4.id))
+
+        # Avec un élève : niveau figé et suppression refusée.
+        student = User.objects.create_user(username='s1', email='s1@x.mr', password='x', role=User.Role.STUDENT)
+        Classroom.objects.get(pk=classroom_id).students.add(student)
+        r = self.client.patch(detail, {'level': self.l5.id}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('a des élèves', str(r.data['level']))
+        r = self.client.delete(detail)
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(Classroom.objects.filter(pk=classroom_id).exists())
+
+        # Vide : suppression acceptée. La classe d'un autre enseignant : 404.
+        Classroom.objects.get(pk=classroom_id).students.remove(student)
+        self.assertEqual(self.client.delete(detail).status_code, 204)
+        foreign = Classroom.objects.create(name='X', level=self.l5)
+        foreign.teachers.add(self.other)
+        self.assertEqual(self.client.delete(reverse('classroom-detail', kwargs={'pk': foreign.id})).status_code, 404)

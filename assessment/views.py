@@ -78,6 +78,11 @@ def _locked_skill_response(request, skill):
     if request.user.role in staff_roles:
         return None
     student = request.user
+    if not student_path.unit_is_visible(student, skill.goal.lesson.unit_id):
+        return Response(
+            {'detail': "Ce contenu est réservé à une autre classe.", 'code': 'not_in_your_class'},
+            status=status.HTTP_404_NOT_FOUND,
+        )
     week = student_path.open_week_for_subject(student, student_path.subject_of_skill(skill))
     if student_path.skill_is_open(student, skill, week):
         return None
@@ -742,7 +747,8 @@ class StudentSkillMapView(APIView):
         path = student_path.build_subject_path(student, unit.subject)
         unit_entry = next((u for u in path['units'] if u['unit'].id == unit.id), None)
         if unit_entry is None:
-            return Response({'detail': "Unité non publiée."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'detail': "Unité non publiée ou réservée à une autre classe."},
+                            status=status.HTTP_404_NOT_FOUND)
 
         return Response({
             'subject': {'id': unit.subject.id, 'name': unit.subject.name},

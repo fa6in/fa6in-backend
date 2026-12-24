@@ -68,6 +68,8 @@ def proposal(student, classroom, week=None):
     )
     if level_id:
         lessons = lessons.filter(unit__subject__level_id=level_id)
+    # Seulement les unités visibles par l'élève (sans classe ou de sa classe).
+    lessons = lessons.filter(unit__in=student_path.visible_units(student))
     lessons = [lesson for lesson in lessons if (student_path.lesson_week(lesson) or 0) and student_path.lesson_week(lesson) < week]
     skills = (
         Skill.objects.filter(goal__lesson__in=lessons)

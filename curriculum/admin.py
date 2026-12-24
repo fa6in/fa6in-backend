@@ -41,11 +41,20 @@ class UnitInline(admin.TabularInline):
 
 @admin.register(Unit)
 class UnitAdmin(admin.ModelAdmin):
-    list_display = ('code', 'title', 'subject', 'order_index', 'is_published', 'created_by')
-    list_filter = ('subject__level__stage', 'subject', 'is_published')
+    list_display = ('code', 'title', 'subject', 'classrooms_list', 'order_index', 'is_published', 'created_by')
+    list_filter = ('subject__level__stage', 'subject', 'is_published', 'classrooms')
     search_fields = ('code', 'title', 'central_question')
     autocomplete_fields = ('subject', 'created_by')
+    filter_horizontal = ('classrooms',)
     readonly_fields = ('created_at',)
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related('classrooms')
+
+    @admin.display(description='الأقسام')
+    def classrooms_list(self, obj):
+        names = [c.name for c in obj.classrooms.all()]
+        return '، '.join(names) if names else 'كل تلاميذ المستوى'
 
 
 class GoalInline(admin.TabularInline):

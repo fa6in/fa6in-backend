@@ -145,8 +145,10 @@ check("tableau de bord classe : overview", 'struggling_skills' in dash['overview
 al = t.get('/api/alerts/?status=open').json()
 al = al.get('results', al) if isinstance(al, dict) else al
 check("liste des alertes accessible", isinstance(al, list), al)
-r = t.post('/api/auth/classrooms/', {'name': 'X', 'level': 1}, format='json')
-check("créer une classe = 403 pour un enseignant", r.status_code == 403, r.status_code)
+# L'enseignant peut créer sa classe (testé dans users/tests.py) ; ici sans
+# nom, pour ne rien laisser dans la base de test.
+r = t.post('/api/auth/classrooms/', {'name': '', 'level': 1}, format='json')
+check("créer une classe sans nom = 400 (l'enseignant a le droit de créer)", r.status_code == 400, r.status_code)
 
 print("\n6) Autre enseignant (prof_autre, sans classe)")
 o = login('prof_autre')

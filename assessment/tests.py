@@ -535,12 +535,14 @@ class FatinFlowTestCase(APITestCase):
         rows = self.client.get(reverse('teacher-dashboard-students-progress'), {'classroom': classroom.id}).data
         self.assertEqual([r['student_id'] for r in rows], [self.student.id])
 
-        # L'enseignant ajoute un élève, mais ne crée pas de classe.
+        # L'enseignant ajoute un élève ; il peut aussi créer sa classe (il en est le seul enseignant).
         resp = self.client.post(reverse('classroom-add-students', kwargs={'pk': classroom.id}),
                                 {'students': [other_student.id]}, format='json')
         self.assertEqual(resp.data['students_count'], 2)
         resp = self.client.post(reverse('classroom-list'), {'name': 'X', 'level': self.level.id}, format='json')
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data['teachers'], [self.teacher.id])
+        type(classroom).objects.filter(pk=resp.data['id']).delete()
 
         # Fiche skills de l'élève.
         detail_url = reverse('student-skills-detail', kwargs={'student_id': self.student.id})
@@ -855,3 +857,195 @@ class AccountFlowTestCase(APITestCase):
         student.refresh_from_db()
         self.assertFalse(student.is_active)
         self.assertEqual(student.role, User.Role.TEACHER)
+
+
+class TeacherUnitForClassroomTestCase(APITestCase):
+    """
+    L'enseignant importe une unité (leçons, objectifs, skills, exercices,
+    relation de prérequis) en choisissant la matière ET sa classe, avec les
+    mêmes API que l'écran d'import du frontend. Vérifie que :
+    - seuls les élèves de cette classe voient l'unité, leçon par leçon selon
+      leur semaine (semaine 1 ouverte, semaine 2 fermée jusqu'à la fin de la 1) ;
+    - les élèves d'une autre classe du même niveau ne la voient pas (parcours,
+      accueil, carte des skills, séance, rattrapage) et gardent leurs cours :
+      les unités sans classe (pour tout le niveau) et celles de leur classe ;
+    - la relation de prérequis importée fonctionne pour la classe concernée ;
+    - l'enseignant ne peut choisir que ses classes, du niveau de la matière.
+    """
+
+    def setUp(self):
+        from users.models import Classroom
+
+        stage = Stage.objects.create(name='الابتدائي', code='PRIM', order_index=1)
+        self.level = Level.objects.create(stage=stage, name='الخامسة', code='P5', order_index=5)
+        other_level = Level.objects.create(stage=stage, name='الرابعة', code='P4', order_index=4)
+        self.subject = Subject.objects.create(level=self.level, name='الرياضيات')
+
+        self.teacher = make_user('sarah', User.Role.TEACHER)
+        self.other_teacher = make_user('salem', User.Role.TEACHER)
+        self.class_a = Classroom.objects.create(name='5A', level=self.level)
+        self.class_b = Classroom.objects.create(name='5B', level=self.level)
+        self.class_4 = Classroom.objects.create(name='4A', level=other_level)
+        self.class_a.teachers.add(self.teacher)
+        self.class_4.teachers.add(self.teacher)
+        self.class_b.teachers.add(self.other_teacher)
+
+        self.ali = make_user('ali', User.Role.STUDENT)      # 5A : classe visée
+        self.mona = make_user('mona', User.Role.STUDENT)    # 5B : même niveau, autre classe
+        for student, classroom in ((self.ali, self.class_a), (self.mona, self.class_b)):
+            StudentProfile.objects.create(user=student, level=self.level)
+            classroom.students.add(student)
+
+        # Unité existante sans classe : pour tout le niveau.
+        self.common = Unit.objects.create(subject=self.subject, code='U00', title='مراجعة', order_index=0,
+                                          is_published=True)
+        lesson = Lesson.objects.create(unit=self.common, code='U00-L01', title='مراجعة عامة', order_index=1)
+        gc = Goal.objects.create(lesson=lesson, goal_type='conceptual', title='م', order_index=1)
+        go = Goal.objects.create(lesson=lesson, goal_type='operational', title='ع', order_index=2)
+        self.common_skill = make_skill(gc, 'SK-U00-C', 'مراجعة 1')
+        make_skill(go, 'SK-U00-O', 'مراجعة 2')
+        lesson.is_published = True
+        lesson.save()
+
+    # ---- import de l'unité par l'enseignant (mêmes appels que le frontend) ----
+
+    def post(self, name, body, expected=201, **kwargs):
+        r = self.client.post(reverse(name, kwargs=kwargs or None), body, format='json')
+        self.assertEqual(r.status_code, expected, r.data)
+        return r.data
+
+    def import_unit(self, classrooms):
+        self.client.force_authenticate(self.teacher)
+        unit = self.post('unit-list', {'subject': self.subject.id, 'code': 'U05', 'title': 'الكسور',
+                                       'order_index': 5, 'classrooms': classrooms})
+        skills = {}
+        for number, week in ((1, 1), (2, 2)):
+            lesson = self.post('lesson-list', {'unit': unit['id'], 'code': f'U05-L0{number}',
+                                               'title': f'الدرس {number}', 'order_index': number, 'week': week})
+            for goal_type, order in (('conceptual', 1), ('operational', 2)):
+                goal = self.post('goal-list', {'lesson': lesson['id'], 'goal_type': goal_type,
+                                               'title': goal_type, 'order_index': order})
+                code = f'SK-U05-L0{number}-{goal_type[0].upper()}'
+                skill = self.post('skill-list', {'goal': goal['id'], 'code': code, 'name': code,
+                                                 'skill_type': goal_type, 'order_index': 1})
+                skills[(number, goal_type)] = skill['id']
+                chunks = [('rule', 'قاعدة', None), ('example', 'مثال', None)] + [
+                    ('practice', f'سؤال {i}', 'صح') for i in range(5)
+                ]
+                for i, (chunk_type, content, answer) in enumerate(chunks):
+                    body = {'skill': skill['id'], 'code': f'{code}-{i}', 'chunk_type': chunk_type,
+                            'content': content, 'order_index': i, 'difficulty': 1}
+                    if answer:
+                        body.update({'correct_answer': answer, 'options': [
+                            {'id': 'a', 'text': 'صح', 'is_correct': True},
+                            {'id': 'b', 'text': 'خطأ', 'is_correct': False, 'error_category': 'concept'},
+                        ]})
+                    self.post('chunk-list', body)
+        # Relation dans l'unité : la skill opérationnelle de L01 a pour prérequis la conceptuelle.
+        self.post('prerequisite-list', {'skill': skills[(1, 'operational')],
+                                        'prerequisite': skills[(1, 'conceptual')]})
+        for number in (1, 2):
+            lesson_id = Lesson.objects.get(code=f'U05-L0{number}').id
+            self.post('lesson-publish', {}, expected=200, pk=lesson_id)
+        self.post('unit-publish', {}, expected=200, pk=unit['id'])
+        self.client.force_authenticate(None)
+        return unit, {key: Skill.objects.get(pk=pk) for key, pk in skills.items()}
+
+    # ---- côté élève ----------------------------------------------------
+
+    def path(self, student):
+        self.client.force_authenticate(student)
+        r = self.client.get(reverse('student-path', kwargs={'student_id': student.id}),
+                            {'subject': self.subject.id})
+        self.assertEqual(r.status_code, 200, r.data)
+        return r.data
+
+    def next_action(self, student, skill):
+        self.client.force_authenticate(student)
+        return self.client.get(reverse('student-next-action', kwargs={'student_id': student.id}),
+                               {'skill': skill.id})
+
+    def master(self, student, skill):
+        StudentProgress.objects.update_or_create(
+            student=student, skill=skill,
+            defaults={'attempts': 5, 'correct_count': 5, 'mastery': 1, 'consecutive_correct': 5,
+                      'status': StudentProgress.Status.MASTERED},
+        )
+
+    def test_only_the_selected_class_sees_the_unit_by_week(self):
+        unit, skills = self.import_unit([self.class_a.id])
+        self.assertEqual(Unit.objects.get(pk=unit['id']).classrooms.get(), self.class_a)
+
+        # Élève de 5A : l'unité commune + l'unité importée ; semaine 1 ouverte, semaine 2 fermée.
+        data = self.path(self.ali)
+        self.assertEqual([u['code'] for u in data['units']], ['U00', 'U05'])
+        u05 = data['units'][1]
+        self.assertEqual(data['current_week'], 1)
+        self.assertEqual([(l['week'], l['status']) for l in u05['lessons']], [(1, 'current'), (2, 'locked')])
+        self.assertEqual(u05['next_opening_week'], 2)
+        self.assertEqual(self.next_action(self.ali, skills[(1, 'conceptual')]).status_code, 200)
+        locked = self.next_action(self.ali, skills[(2, 'conceptual')])
+        self.assertEqual((locked.status_code, locked.data['code'], locked.data['opens_week']),
+                         (403, 'lesson_locked', 2))
+
+        # Semaine 1 terminée : la semaine 2 s'ouvre pour lui.
+        self.master(self.ali, skills[(1, 'conceptual')])
+        self.master(self.ali, skills[(1, 'operational')])
+        data = self.path(self.ali)
+        self.assertEqual(data['current_week'], 2)
+        self.assertEqual([l['status'] for l in data['units'][1]['lessons']], ['done', 'current'])
+        self.assertEqual(self.next_action(self.ali, skills[(2, 'conceptual')]).status_code, 200)
+
+        # Élève de 5B (même niveau) : ne voit que l'unité commune ; la semaine
+        # ouverte ne tient pas compte de l'unité de 5A.
+        data = self.path(self.mona)
+        self.assertEqual([u['code'] for u in data['units']], ['U00'])
+        self.assertIsNone(data['current_week'])
+        hidden = self.next_action(self.mona, skills[(1, 'conceptual')])
+        self.assertEqual((hidden.status_code, hidden.data['code']), (404, 'not_in_your_class'))
+        self.assertEqual(self.next_action(self.mona, self.common_skill).status_code, 200)
+
+        # Ni dans la carte des skills de l'unité, ni dans l'accueil.
+        self.client.force_authenticate(self.mona)
+        skill_map_url = reverse('student-skill-map', kwargs={'student_id': self.mona.id})
+        self.assertEqual(self.client.get(skill_map_url, {'unit': unit['id']}).status_code, 404)
+        common_map = self.client.get(skill_map_url, {'unit': self.common.id})
+        self.assertEqual(common_map.status_code, 200)
+        self.assertIn('SK-U00-C', str(common_map.data))
+        home = self.client.get(reverse('student-home', kwargs={'student_id': self.mona.id})).data
+        self.assertNotIn('الكسور', str(home))
+        self.assertNotIn('SK-U05', str(home))
+
+    def test_imported_prerequisite_relation_works_for_the_class(self):
+        _unit, skills = self.import_unit([self.class_a.id])
+        skill = skills[(1, 'operational')]
+        self.client.force_authenticate(self.ali)
+        url = reverse('student-submit-answer', kwargs={'student_id': self.ali.id})
+        self.assertEqual(self.next_action(self.ali, skill).data['chunk']['chunk_type'], 'rule')
+        self.assertEqual(self.next_action(self.ali, skill).data['chunk']['chunk_type'], 'example')
+        for _ in range(5):  # tout le groupe faux
+            step = self.next_action(self.ali, skill).data
+            self.client.post(url, {'chunk_id': step['chunk']['id'], 'answer': 'خطأ', 'time_taken': 20})
+        redirect = self.next_action(self.ali, skill).data
+        self.assertEqual(redirect['action'], 'redirect_to_prerequisite')
+        self.assertEqual(redirect['new_skill']['id'], skills[(1, 'conceptual')].id)
+
+    def test_teacher_can_only_target_own_class_of_the_subject_level(self):
+        self.client.force_authenticate(self.teacher)
+        body = {'subject': self.subject.id, 'code': 'U09', 'title': 'x'}
+        r = self.client.post(reverse('unit-list'), {**body, 'classrooms': [self.class_b.id]}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("n'enseignez pas", str(r.data['classrooms']))
+        r = self.client.post(reverse('unit-list'), {**body, 'classrooms': [self.class_4.id]}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('autre niveau', str(r.data['classrooms']))
+        self.assertFalse(Unit.objects.filter(code='U09').exists())
+
+    def test_catch_up_proposal_ignores_other_class_units(self):
+        _unit, skills = self.import_unit([self.class_a.id])
+        Lesson.objects.filter(unit=self.common).update(week=1)
+        self.client.force_authenticate(self.other_teacher)
+        r = self.client.get(reverse('student-catch-up-proposal', kwargs={'student_id': self.mona.id}), {'week': 5})
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertNotIn('SK-U05', str(r.data))
+        self.assertIn('SK-U00-C', str(r.data))

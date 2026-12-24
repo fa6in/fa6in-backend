@@ -4,7 +4,7 @@ users/views.py
 
 from rest_framework import viewsets, permissions, status, generics
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -408,8 +408,9 @@ class ClassroomViewSet(viewsets.ModelViewSet):
     """
     /api/auth/classrooms/
 
-    - Enseignant : voit uniquement ses classes ; peut ajouter / retirer des
-      élèves de ses classes (add_students / remove_students).
+    - Enseignant : voit uniquement ses classes ; peut créer sa classe (il en
+      devient le seul enseignant, wilaya = la sienne), la modifier, la supprimer
+      si elle est vide, et ajouter / retirer des élèves (add_students / remove_students).
     - Administrateur : création, modification, suppression de toutes les classes.
     - GET /classrooms/{id}/students/ : élèves de la classe avec leur progression.
     """
@@ -424,14 +425,37 @@ class ClassroomViewSet(viewsets.ModelViewSet):
             qs = qs.filter(teachers=self.request.user)
         return qs
 
-    ADMIN_ONLY_ACTIONS = ('create', 'update', 'partial_update', 'destroy')
+    WRITE_ACTIONS = ('create', 'update', 'partial_update', 'destroy')
 
-    def initial(self, request, *args, **kwargs):
-        super().initial(request, *args, **kwargs)
-        # Vérifié avant toute validation : un enseignant reçoit 403, jamais 400.
-        if self.action in self.ADMIN_ONLY_ACTIONS \
-                and request.user.role not in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN):
-            raise PermissionDenied("Seuls les administrateurs peuvent créer, modifier ou supprimer une classe.")
+    def _is_teacher(self):
+        return self.request.user.role == User.Role.TEACHER
+
+    def get_serializer_class(self):
+        from .serializers import TeacherClassroomSerializer
+
+        if self._is_teacher() and self.action in ('create', 'update', 'partial_update'):
+            return TeacherClassroomSerializer
+        return ClassroomSerializer
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        if not self._is_teacher():
+            serializer.save()
+            return
+        teacher = self.request.user
+        school = (serializer.validated_data.get('school') or '').strip() or teacher.school or ''
+        classroom = serializer.save(wilaya_id=teacher.wilaya_id, school=school)
+        classroom.teachers.add(teacher)
+        # La classe compte parmi les niveaux qu'il enseigne.
+        profile, _created = TeacherProfile.objects.get_or_create(user=teacher)
+        profile.levels.add(classroom.level)
+
+    def perform_destroy(self, instance):
+        if self._is_teacher() and instance.students.exists():
+            raise ValidationError({'detail': (
+                "La classe a encore des élèves : transférez-les ou retirez-les avant de la supprimer."
+            )})
+        instance.delete()
 
     def _change_students(self, request, add):
         from .classrooms import can_place

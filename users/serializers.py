@@ -254,6 +254,56 @@ class ClassroomSerializer(serializers.ModelSerializer):
         return alerts.count()
 
 
+class TeacherClassroomSerializer(ClassroomSerializer):
+    """
+    Classe créée / modifiée par un enseignant.
+
+    - L'enseignant en devient le seul enseignant (teachers en lecture seule).
+    - Wilaya : celle de l'enseignant (lecture seule) ; école : par défaut la sienne.
+    - Les élèves s'ajoutent ensuite (create-students / add-students).
+    - Niveau : un de ses niveaux s'il en a ; modifiable seulement si la classe est vide.
+    """
+
+    # Redéclarés en lecture seule (read_only_fields ne s'applique pas aux champs déclarés).
+    teachers = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
+    students = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
+    wilaya = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    class Meta(ClassroomSerializer.Meta):
+        read_only_fields = ['created_at']
+
+    def validate_level(self, level):
+        teacher = self.context['request'].user
+        profile = getattr(teacher, 'teacher_profile', None)
+        levels = set(profile.levels.values_list('id', flat=True)) if profile else set()
+        if levels and level.id not in levels:
+            raise serializers.ValidationError(
+                "Ce niveau ne fait pas partie des niveaux que vous enseignez "
+                "(ajoutez-le d'abord à votre profil)."
+            )
+        if self.instance is not None and level.id != self.instance.level_id and self.instance.students.exists():
+            raise serializers.ValidationError(
+                "Impossible de changer le niveau d'une classe qui a des élèves : "
+                "créez une autre classe ou transférez d'abord les élèves."
+            )
+        return level
+
+    def validate(self, attrs):
+        teacher = self.context['request'].user
+        name = (attrs.get('name') or getattr(self.instance, 'name', '')).strip()
+        level = attrs.get('level') or getattr(self.instance, 'level', None)
+        if not name:
+            raise serializers.ValidationError({'name': ["Le nom de la classe est obligatoire."]})
+        if 'name' in attrs:
+            attrs['name'] = name
+        same = Classroom.objects.filter(teachers=teacher, name__iexact=name, level=level)
+        if self.instance is not None:
+            same = same.exclude(pk=self.instance.pk)
+        if same.exists():
+            raise serializers.ValidationError({'name': ["Vous avez déjà une classe avec ce nom pour ce niveau."]})
+        return attrs
+
+
 class ClassroomStudentsSerializer(serializers.Serializer):
     """Corps de add_students / remove_students : {"students": [ids]}."""
     students = serializers.PrimaryKeyRelatedField(

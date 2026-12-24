@@ -22,13 +22,20 @@ Règles d'ouverture (progression SUCCESSIVE par semaine du programme) :
   Decision Engine qui y redirige l'étudiant s'il bloque
   (engine.find_prerequisite_redirect).
 - "Terminée" = toutes les skills maîtrisées.
+
+Visibilité par classe :
+- Une unité sans classe (Unit.classrooms vide) est visible par tous les
+  élèves du niveau de sa matière.
+- Une unité affectée à des classes n'est visible que par les élèves de ces
+  classes : pour les autres, elle n'existe pas (ni parcours, ni semaine
+  ouverte, ni séance, ni retour au prérequis vers ses skills).
 """
 
 from collections import defaultdict
 
 from django.db.models import Q
 
-from curriculum.models import Goal, Lesson, Subject
+from curriculum.models import Goal, Lesson, Subject, Unit
 from skills.models import Prerequisite, Skill
 from users.models import StudentProfile
 from .models import StudentProgress
@@ -48,6 +55,15 @@ def student_subjects(student):
     if level_id:
         return qs.filter(level_id=level_id).order_by('name')
     return qs.filter(units__is_published=True).distinct().order_by('level__order_index', 'name')
+
+
+def visible_units(student):
+    """Sous-requête des unités visibles par l'élève (sans classe, ou d'une de ses classes)."""
+    return Unit.objects.filter(Q(classrooms__isnull=True) | Q(classrooms__students=student)).values('pk')
+
+
+def unit_is_visible(student, unit_id):
+    return Unit.objects.filter(pk=unit_id, pk__in=visible_units(student)).exists()
 
 
 def _skill_sort_key(skill):
@@ -82,11 +98,11 @@ def lesson_is_open(lesson, open_week):
     return open_week is None or week is None or week <= open_week
 
 
-def _published_lessons(subject):
-    return list(
-        Lesson.objects.filter(unit__subject=subject, unit__is_published=True, is_published=True)
-        .order_by('order_index', 'id')
-    )
+def _published_lessons(subject, student=None):
+    qs = Lesson.objects.filter(unit__subject=subject, unit__is_published=True, is_published=True)
+    if student is not None:
+        qs = qs.filter(unit__in=visible_units(student))
+    return list(qs.order_by('order_index', 'id'))
 
 
 def compute_open_week(lessons, skills_by_lesson, mastered_ids):
@@ -105,7 +121,7 @@ def compute_open_week(lessons, skills_by_lesson, mastered_ids):
 
 def open_week_for_subject(student, subject):
     """Semaine ouverte d'un étudiant pour une matière (voir compute_open_week)."""
-    lessons = _published_lessons(subject)
+    lessons = _published_lessons(subject, student)
     skills_by_lesson = defaultdict(list)
     for skill_id, lesson_id in Skill.objects.filter(goal__lesson__in=lessons).values_list('id', 'goal__lesson_id'):
         skills_by_lesson[lesson_id].append(skill_id)
@@ -116,7 +132,9 @@ def open_week_for_subject(student, subject):
 
 
 def skill_is_open(student, skill, open_week=_UNSET_WEEK):
-    """Vrai si la leçon de la skill est ouverte pour l'étudiant."""
+    """Vrai si la leçon de la skill est ouverte pour l'étudiant (et son unité visible)."""
+    if not unit_is_visible(student, skill.goal.lesson.unit_id):
+        return False
     if open_week is _UNSET_WEEK:
         open_week = open_week_for_subject(student, subject_of_skill(skill))
     return lesson_is_open(skill.goal.lesson, open_week)
@@ -144,7 +162,9 @@ def build_subject_path(student, subject):
 
     Statut d'une skill : 'mastered' | 'in_progress' | 'available' | 'locked'.
     """
-    units = list(subject.units.filter(is_published=True).order_by('order_index', 'id'))
+    units = list(
+        subject.units.filter(is_published=True, pk__in=visible_units(student)).order_by('order_index', 'id')
+    )
     lessons = list(
         Lesson.objects.filter(unit__in=units, is_published=True).order_by('order_index', 'id')
     )
@@ -342,4 +362,5 @@ def subjects_with_skills_query(student):
         Q(goal__lesson__is_published=True)
         & Q(goal__lesson__unit__is_published=True)
         & Q(goal__lesson__unit__subject__in=subjects)
+        & Q(goal__lesson__unit__in=visible_units(student))
     )

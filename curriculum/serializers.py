@@ -53,17 +53,27 @@ class SubjectSerializer(serializers.ModelSerializer):
         return rep
 
 
+def _classrooms_detail(unit):
+    return [{'id': c.id, 'name': c.name} for c in unit.classrooms.all()]
+
+
 class UnitListSerializer(serializers.ModelSerializer):
     """Version allégée pour les listes."""
     subject_name = serializers.CharField(source='subject.name', read_only=True)
     lessons_count = serializers.IntegerField(source='lessons.count', read_only=True)
+    classrooms_detail = serializers.SerializerMethodField()
 
     class Meta:
         model = Unit
         fields = [
             'id', 'code', 'title', 'subject', 'subject_name',
             'order_index', 'is_published', 'thumbnail', 'lessons_count',
+            'classrooms', 'classrooms_detail',
         ]
+        read_only_fields = ['classrooms']
+
+    def get_classrooms_detail(self, obj):
+        return _classrooms_detail(obj)
 
     def to_representation(self, instance):
         rep = super().to_representation(instance)
@@ -72,8 +82,15 @@ class UnitListSerializer(serializers.ModelSerializer):
 
 
 class UnitDetailSerializer(serializers.ModelSerializer):
+    """
+    `classrooms` : classes destinataires (liste d'ids, facultative).
+    Vide = tous les élèves du niveau de la matière ; sinon seuls les élèves de
+    ces classes voient l'unité. Un enseignant ne peut choisir que ses classes,
+    et chaque classe doit être du niveau de la matière.
+    """
     subject_name = serializers.CharField(source='subject.name', read_only=True)
     created_by_username = serializers.CharField(source='created_by.username', read_only=True)
+    classrooms_detail = serializers.SerializerMethodField()
 
     class Meta:
         model = Unit
@@ -82,9 +99,34 @@ class UnitDetailSerializer(serializers.ModelSerializer):
             'main_goal_description', 'central_question', 'main_skill_domain',
             'term', 'competency_ref',
             'order_index', 'is_published', 'thumbnail', 'created_by',
-            'created_by_username', 'created_at',
+            'created_by_username', 'created_at', 'classrooms', 'classrooms_detail',
         ]
         read_only_fields = ['created_at', 'created_by']
+        extra_kwargs = {'classrooms': {'required': False}}
+
+    def get_classrooms_detail(self, obj):
+        return _classrooms_detail(obj)
+
+    def validate(self, attrs):
+        classrooms = attrs.get('classrooms')
+        if not classrooms:
+            return attrs
+        subject = attrs.get('subject') or getattr(self.instance, 'subject', None)
+        wrong_level = [c.name for c in classrooms if subject is not None and c.level_id != subject.level_id]
+        if wrong_level:
+            raise serializers.ValidationError({'classrooms': [
+                f"Classe d'un autre niveau que la matière : {', '.join(wrong_level)}."
+            ]})
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is not None and user.role == User.Role.TEACHER:
+            mine = set(user.teaching_classrooms.values_list('id', flat=True))
+            foreign = [c.name for c in classrooms if c.id not in mine]
+            if foreign:
+                raise serializers.ValidationError({'classrooms': [
+                    f"Vous n'enseignez pas dans cette classe : {', '.join(foreign)}."
+                ]})
+        return attrs
 
     def to_representation(self, instance):
         rep = super().to_representation(instance)

@@ -8,6 +8,8 @@ from .views import (
     UnitViewSet,
     LessonViewSet,
     GoalViewSet,
+    StageLevelImportView,
+    StageLevelTemplateView,
 )
 
 # On utilise as_view() pour chaque action (list, create, retrieve, update, partial_update, destroy)
@@ -16,6 +18,13 @@ urlpatterns = [
     path('stages/', StageViewSet.as_view({'get': 'list','post': 'create'}), name='stage-list'),
     path('stages/<int:pk>/', StageViewSet.as_view({'get': 'retrieve','put': 'update','patch': 'partial_update','delete': 'destroy'}), name='stage-detail'),
     
+    # Import Excel des étapes, niveaux et matières (administrateur)
+    path('import/', StageLevelImportView.as_view(), name='curriculum-import'),
+    path('import/template/', StageLevelTemplateView.as_view(), name='curriculum-import-template'),
+    # Anciennes adresses (étapes + niveaux), même vue.
+    path('import/stages-levels/', StageLevelImportView.as_view(), name='stage-level-import'),
+    path('import/stages-levels/template/', StageLevelTemplateView.as_view(), name='stage-level-template'),
+
     # Levels
     path('levels/', LevelViewSet.as_view({'get': 'list','post': 'create'}), name='level-list'),
     path('levels/<int:pk>/', LevelViewSet.as_view({'get': 'retrieve','put': 'update','patch': 'partial_update','delete': 'destroy'}), name='level-detail'),

@@ -142,6 +142,15 @@ class Unit(models.Model):
     )
     order_index = models.IntegerField(_('الترتيب'), default=0)
     is_published = models.BooleanField(_('منشورة'), default=False)
+    # Classes destinataires : vide = tous les élèves du niveau de la matière ;
+    # sinon seuls les élèves de ces classes voient l'unité (voir assessment/path.py).
+    classrooms = models.ManyToManyField(
+        'users.Classroom',
+        blank=True,
+        related_name='units',
+        verbose_name=_('الأقسام'),
+        help_text=_("فارغ: تظهر لكل تلاميذ المستوى. وإلا: لتلاميذ هذه الأقسام فقط."),
+    )
     thumbnail = models.ImageField(_('الصورة المصغرة'), upload_to='units/', null=True, blank=True)
     created_at = models.DateTimeField(_('تاريخ الإنشاء'), auto_now_add=True)
 

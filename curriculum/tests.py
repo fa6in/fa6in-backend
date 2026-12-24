@@ -206,3 +206,157 @@ class UnitSectionsTestCase(APITestCase):
         self.assertEqual(len(resp.data), 2)
         self.assertEqual(resp.data[0]['code'], 'U01-L01')
         self.assertEqual(resp.data[1]['code'], 'U01-L02')
+
+
+class StageLevelExcelImportTestCase(APITestCase):
+    """Import Excel des étapes et niveaux : admin seul, création / mise à jour par code, tout ou rien."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user(username='boss', email='boss@x.mr', password='x', role=User.Role.ADMIN)
+        self.teacher = User.objects.create_user(username='prof', email='prof@x.mr', password='x', role=User.Role.TEACHER)
+        self.prim = Stage.objects.create(name='ابتدائي قديم', code='PRIM', order_index=1)
+        self.url = reverse('stage-level-import')
+
+    @staticmethod
+    def workbook(stages, levels, stage_title='المراحل', level_title='السنوات', subjects=None):
+        from io import BytesIO
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = stage_title
+        for row in stages:
+            ws.append(row)
+        ws = wb.create_sheet(level_title)
+        for row in levels:
+            ws.append(row)
+        if subjects is not None:
+            ws = wb.create_sheet('المواد')
+            for row in subjects:
+                ws.append(row)
+        buffer = BytesIO()
+        wb.save(buffer)
+        return SimpleUploadedFile('data.xlsx', buffer.getvalue(),
+                                  content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+    def valid_file(self):
+        return self.workbook(
+            [['الرمز (code)', 'الاسم (name)', 'الترتيب (order_index)', 'الوصف (description)'],
+             ['PRIM', 'المرحلة الابتدائية', 1, ''],
+             ['COL', 'المرحلة الإعدادية', 2, 'من الأولى إلى الرابعة']],
+            [['رمز المرحلة', 'الرمز', 'الاسم', 'الترتيب'],
+             ['PRIM', 'P1', 'السنة الأولى ابتدائي', 1],
+             ['PRIM', 'P2', 'السنة الثانية ابتدائي', 2],
+             ['COL', 'C1', 'السنة الأولى إعدادي', None]],
+        )
+
+    def test_only_admin(self):
+        self.client.force_authenticate(self.teacher)
+        self.assertEqual(self.client.post(self.url, {'file': self.valid_file()}, format='multipart').status_code, 403)
+        self.assertEqual(self.client.get(reverse('stage-level-template')).status_code, 403)
+
+    def test_dry_run_then_import_then_update(self):
+        self.client.force_authenticate(self.admin)
+        r = self.client.post(self.url + '?dry_run=1', {'file': self.valid_file()}, format='multipart')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual((r.data['stages']['created'], r.data['stages']['updated']), (1, 1))
+        self.assertEqual(r.data['levels']['created'], 3)
+        self.assertFalse(Level.objects.exists())  # aperçu : rien d'enregistré
+
+        r = self.client.post(self.url, {'file': self.valid_file()}, format='multipart')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.prim.refresh_from_db()
+        self.assertEqual(self.prim.name, 'المرحلة الابتدائية')  # mis à jour par son code
+        self.assertEqual(Stage.objects.count(), 2)
+        c1 = Level.objects.get(code='C1')
+        self.assertEqual((c1.stage.code, c1.order_index), ('COL', 1))
+
+        # Réimport identique : tout « unchanged », aucun doublon.
+        r = self.client.post(self.url, {'file': self.valid_file()}, format='multipart')
+        self.assertEqual((r.data['stages']['unchanged'], r.data['levels']['unchanged']), (2, 3))
+        self.assertEqual(Level.objects.count(), 3)
+
+    def test_errors_save_nothing(self):
+        self.client.force_authenticate(self.admin)
+        bad = self.workbook(
+            [['code', 'name'], ['NEW', 'جديدة'], ['NEW', 'مكررة']],
+            [['stage_code', 'code', 'name', 'order_index'],
+             ['XXX', 'L1', 'سنة', 1],
+             ['PRIM', '', 'بدون رمز', 1],
+             ['PRIM', 'L3', 'سنة', 'abc']],
+        )
+        r = self.client.post(self.url, {'file': bad}, format='multipart')
+        self.assertEqual(r.status_code, 400)
+        found = {(e['sheet'], e['row'], e['field']) for e in r.data['errors']}
+        self.assertTrue({('المراحل', 3, 'code'), ('السنوات', 2, 'stage_code'),
+                         ('السنوات', 3, 'code'), ('السنوات', 4, 'order_index')} <= found, found)
+        self.assertFalse(Stage.objects.filter(code='NEW').exists())
+
+    def test_bad_file_and_template(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        self.client.force_authenticate(self.admin)
+        r = self.client.post(self.url, {'file': SimpleUploadedFile('x.xlsx', b'not excel')}, format='multipart')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('detail', r.data)
+        self.assertEqual(self.client.post(self.url, {}, format='multipart').status_code, 400)
+
+        r = self.client.get(reverse('stage-level-template'))
+        self.assertEqual(r.status_code, 200)
+        wb = load_workbook(BytesIO(r.content))
+        self.assertEqual(wb.sheetnames, ['المراحل', 'السنوات', 'المواد'])
+        self.assertEqual(wb['المراحل']['A2'].value, 'PRIM')
+        # Le modèle téléchargé se réimporte tel quel.
+        r = self.client.post(self.url, {'file': SimpleUploadedFile('t.xlsx', r.content)}, format='multipart')
+        self.assertEqual(r.status_code, 200, r.data)
+
+    def test_subjects_created_updated_by_level_and_name(self):
+        self.client.force_authenticate(self.admin)
+        p1 = Level.objects.create(stage=self.prim, name='الأولى', code='P1', order_index=1)
+        math = Subject.objects.create(level=p1, name='الرياضيات', color='#3B82C4', icon='calc', is_active=True)
+        file = lambda: self.workbook(
+            [['code', 'name'], ['COL', 'الإعدادي']],
+            [['stage_code', 'code', 'name'], ['COL', 'C1', 'الأولى إعدادي']],
+            subjects=[['رمز السنة', 'الاسم', 'الوصف', 'اللون', 'الأيقونة', 'نشطة'],
+                      ['P1', 'الرياضيات', 'الأعداد', '', '', 'لا'],      # mise à jour, couleur / icône gardées
+                      ['C1', 'العلوم', '', 'E0A526', 'flask', None],    # niveau créé dans le même fichier
+                      ['P1', 'اللغة العربية', '', '', '', 1]],
+        )
+        r = self.client.post(reverse('curriculum-import') + '?dry_run=1', {'file': file()}, format='multipart')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual((r.data['subjects']['created'], r.data['subjects']['updated']), (2, 1))
+        self.assertEqual(Subject.objects.count(), 1)
+
+        r = self.client.post(reverse('curriculum-import'), {'file': file()}, format='multipart')
+        self.assertEqual(r.status_code, 200, r.data)
+        math.refresh_from_db()
+        self.assertEqual((math.description, math.color, math.icon, math.is_active), ('الأعداد', '#3B82C4', 'calc', False))
+        science = Subject.objects.get(name='العلوم')
+        self.assertEqual((science.level.code, science.color, science.icon, science.is_active), ('C1', '#E0A526', 'flask', True))
+        self.assertEqual(Subject.objects.get(name='اللغة العربية').color, '#1B7F5C')  # couleur par défaut
+
+        r = self.client.post(reverse('curriculum-import'), {'file': file()}, format='multipart')
+        self.assertEqual(r.data['subjects']['unchanged'], 3)
+        self.assertEqual(Subject.objects.count(), 3)
+
+    def test_subject_errors(self):
+        self.client.force_authenticate(self.admin)
+        Level.objects.create(stage=self.prim, name='الأولى', code='P1', order_index=1)
+        bad = self.workbook(
+            [['code', 'name']], [['stage_code', 'code', 'name']],
+            subjects=[['level_code', 'name', 'color', 'is_active'],
+                      ['ZZ', 'مادة', '', ''],
+                      ['P1', 'الرياضيات', 'rouge', ''],
+                      ['P1', 'العلوم', '', 'peut-être'],
+                      ['P1', 'التاريخ', '', ''],
+                      ['P1', 'التاريخ', '', ''],
+                      ['P1', '', '', '']],
+        )
+        r = self.client.post(reverse('curriculum-import'), {'file': bad}, format='multipart')
+        self.assertEqual(r.status_code, 400)
+        found = {(e['row'], e['field']) for e in r.data['errors'] if e['sheet'] == 'المواد'}
+        self.assertEqual(found, {(2, 'level_code'), (3, 'color'), (4, 'is_active'), (6, 'name'), (7, 'name')}, r.data['errors'])
+        self.assertFalse(Subject.objects.exists())

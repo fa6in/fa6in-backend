@@ -3,9 +3,12 @@ curriculum/views.py
 """
 
 from django.db import transaction
+from django.http import HttpResponse
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from skills.publishing import lesson_publication_checks
 from users.models import User
@@ -74,9 +77,9 @@ class SubjectViewSet(viewsets.ModelViewSet):
 
 
 class UnitViewSet(viewsets.ModelViewSet):
-    queryset = Unit.objects.select_related('subject', 'created_by').all()
+    queryset = Unit.objects.select_related('subject', 'created_by').prefetch_related('classrooms').all()
     permission_classes = [IsTeacherOrAdminOrReadOnly]
-    filterset_fields = ['subject', 'is_published']
+    filterset_fields = ['subject', 'is_published', 'classrooms']
     search_fields = ['code', 'title', 'central_question']
 
     def get_serializer_class(self):
@@ -194,3 +197,55 @@ class GoalViewSet(viewsets.ModelViewSet):
     serializer_class = GoalSerializer
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     filterset_fields = ['lesson', 'goal_type']
+
+
+class IsSystemAdmin(permissions.BasePermission):
+    """Administrateur du système (rôle admin) ou superutilisateur Django."""
+
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(user and user.is_authenticated and (user.is_superuser or user.role == User.Role.ADMIN))
+
+
+class StageLevelImportView(APIView):
+    """
+    POST /api/curriculum/import/            (multipart, champ « file »)
+    POST /api/curriculum/import/?dry_run=1  -> aperçu, rien n'est enregistré
+    (ancienne adresse conservée : /api/curriculum/import/stages-levels/)
+
+    Importe les étapes (feuille « المراحل »), les niveaux (« السنوات ») et les
+    matières (« المواد ») d'un fichier .xlsx. Étape / niveau retrouvés par leur
+    code, matière par (niveau, nom) : créés s'ils n'existent pas, mis à jour
+    sinon. Tout ou rien.
+    Réponse 200 si tout est bon, 400 avec `errors` sinon (feuille, ligne, champ).
+    """
+    permission_classes = [IsSystemAdmin]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        from .excel_import import ExcelImportError, import_curriculum
+
+        file = request.FILES.get('file')
+        if file is None:
+            return Response({'detail': 'Fichier manquant (champ « file »).'}, status=status.HTTP_400_BAD_REQUEST)
+        dry_run = str(request.query_params.get('dry_run', request.data.get('dry_run', ''))).lower() in ('1', 'true', 'yes')
+        try:
+            result = import_curriculum(file, dry_run=dry_run)
+        except ExcelImportError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result, status=status.HTTP_200_OK if result['ok'] else status.HTTP_400_BAD_REQUEST)
+
+
+class StageLevelTemplateView(APIView):
+    """GET /api/curriculum/import/template/ -> modèle .xlsx (3 feuilles, avec les données actuelles)."""
+    permission_classes = [IsSystemAdmin]
+
+    def get(self, request):
+        from .excel_import import template_workbook
+
+        response = HttpResponse(
+            template_workbook(),
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = 'attachment; filename="curriculum.xlsx"'
+        return response
