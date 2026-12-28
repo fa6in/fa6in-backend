@@ -26,7 +26,7 @@ from curriculum.models import Stage, Level, Subject, Unit, Lesson, Goal
 from skills.models import Skill, Prerequisite, Chunk
 from users.models import User, StudentProfile
 from .evaluation import dominant_error_type, evaluate_results
-from .models import EngineSettings, PrerequisiteReturn, StudentProgress
+from .models import EngineSettings, PrerequisiteReturn, StudentProgress, TeacherAlert
 
 
 def make_user(username, role):
@@ -60,8 +60,11 @@ class FatinFlowTestCase(APITestCase):
         StudentProfile.objects.create(user=self.student, level=self.level)
         self.subject = Subject.objects.create(level=self.level, name='الرياضيات')
 
-        self.u1 = Unit.objects.create(subject=self.subject, code='U01', title='الكسور', order_index=1, is_published=True)
-        self.u2 = Unit.objects.create(subject=self.subject, code='U02', title='العمليات', order_index=2, is_published=True)
+        # Contenu ajouté par l'enseignante zeinab (elle ne gère que son contenu).
+        self.u1 = Unit.objects.create(subject=self.subject, code='U01', title='الكسور', order_index=1,
+                                      is_published=True, created_by=self.teacher)
+        self.u2 = Unit.objects.create(subject=self.subject, code='U02', title='العمليات', order_index=2,
+                                      is_published=True, created_by=self.teacher)
         self.l1 = Lesson.objects.create(unit=self.u1, code='U01-L01', title='مفهوم الكسر', order_index=1)
         self.l2 = Lesson.objects.create(unit=self.u1, code='U01-L02', title='جمع الكسور', order_index=2)
         self.l3 = Lesson.objects.create(unit=self.u2, code='U02-L01', title='الضرب', order_index=1)
@@ -353,19 +356,58 @@ class FatinFlowTestCase(APITestCase):
         self.assertTrue(results[-1]['redirect']['can_skip'])
         self.assertEqual(self.nxt(skill)['action'], 'redirect_to_prerequisite')
 
-    def test_not_mastered_returns_to_exercises_not_prerequisite(self):
+    def test_not_mastered_with_exercises_left_returns_to_exercises_not_prerequisite(self):
+        skill = self.s_add_diff  # a un prérequis non maîtrisé
+        self.exercises(skill, ['concept'] * 12)
+        self.start(skill)
+        # Une bonne réponse, il reste des exercices : retour aux exercices.
+        results = self.play(skill, [True, False, False, False, False])[1]
+        self.assertEqual(results[-1]['evaluation']['decision'], 'intervention')
+        self.assertIsNone(results[-1]['redirect'])
+        self.assertFalse(PrerequisiteReturn.objects.filter(from_skill=skill).exists())
+        step = self.nxt(skill)
+        self.assertEqual((step['action'], step['mode']), ('show_chunk', 'intervention'))
+
+    def test_all_exercises_done_without_mastery_returns_to_prerequisite(self):
         skill = self.s_add_diff  # a un prérequis non maîtrisé
         self.exercises(skill, ['concept'] * 4)
         self.start(skill)
-        # Une seule bonne réponse, exercices épuisés : retour aux exercices.
+        # Une bonne réponse (pas « tout faux »), tous les exercices faits sans
+        # maîtrise : retour automatique au prérequis.
         results = self.play(skill, [True, False, False, False])[1]
-        evaluation = results[-1]['evaluation']
-        self.assertEqual(evaluation['decision'], 'teacher_review')
-        self.assertIsNone(results[-1]['redirect'])
-        self.assertFalse(PrerequisiteReturn.objects.filter(
-            from_skill=skill, status=PrerequisiteReturn.Status.ACTIVE).exists())
-        step = self.nxt(skill)
-        self.assertEqual((step['action'], step['mode']), ('show_chunk', 'intervention'))
+        last = results[-1]
+        self.assertEqual(last['evaluation']['decision'], 'prerequisite_return')
+        self.assertEqual(last['redirect']['skill']['code'], 'SK-U01-L02-C01')
+        self.assertIn('أنهيت جميع تمارين هذه المهارة', last['redirect']['reason'])
+        self.assertTrue(last['redirect']['can_skip'])
+        self.assertFalse(TeacherAlert.objects.filter(code=TeacherAlert.Code.NO_PREREQ).exists())
+
+        nxt = self.nxt(skill)
+        self.assertEqual(nxt['action'], 'redirect_to_prerequisite')
+        self.assertEqual(nxt['session']['skill']['code'], 'SK-U01-L02-C01')
+
+        # Prérequis maîtrisé : retour sur la skill avec un nouveau cycle d'exercices.
+        self.master(self.s_add_same)
+        nxt = self.nxt(skill)
+        self.assertEqual((nxt['action'], nxt['mode']), ('show_chunk', 'group'))
+        self.assertEqual(PrerequisiteReturn.objects.get(from_skill=skill).status,
+                         PrerequisiteReturn.Status.COMPLETED)
+
+    def test_exhaustion_after_intervention_redirects_to_prerequisite(self):
+        skill = self.s_add_diff
+        self.exercises(skill, ['concept'] * 6)
+        self.start(skill)
+        # Groupe 1/5 juste : intervention, qui consomme le dernier exercice.
+        self.play(skill, [True, False, False, False, False])
+        step, guard = self.nxt(skill), 0
+        while step['action'] == 'show_chunk' and step['mode'] == 'intervention' and guard < 10:
+            guard += 1
+            if step['chunk']['chunk_type'] == 'practice':
+                self.answer(Chunk.objects.get(pk=step['chunk']['id']), 'faux')
+            step = self.nxt(skill)
+        # Plus aucun exercice : next-action renvoie directement vers le prérequis.
+        self.assertEqual(step['action'], 'redirect_to_prerequisite')
+        self.assertEqual(step['new_skill']['code'], 'SK-U01-L02-C01')
 
     def test_student_can_skip_prerequisite_and_move_to_another_skill(self):
         skill = self.s_add_diff
@@ -492,7 +534,8 @@ class FatinFlowTestCase(APITestCase):
 
     def test_unit_publish_requires_published_lesson(self):
         self.client.force_authenticate(self.teacher)
-        unit = Unit.objects.create(subject=self.subject, code='U03', title='الهندسة', order_index=3)
+        unit = Unit.objects.create(subject=self.subject, code='U03', title='الهندسة', order_index=3,
+                                   created_by=self.teacher)
         resp = self.client.post(reverse('unit-publish', kwargs={'pk': unit.id}))
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 

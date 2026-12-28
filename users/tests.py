@@ -240,20 +240,25 @@ class TeacherCreatesOwnClassroomTests(APITestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn('déjà une classe', str(r.data['name']))
         self.assertEqual(self.create(name='').status_code, 400)
-        # Ses niveaux sont maintenant [5e] : une classe de 4e est refusée tant qu'il ne l'ajoute pas.
-        r = self.create(name='4A', level=self.l4.id)
-        self.assertEqual(r.status_code, 400)
-        self.assertIn('niveaux que vous enseignez', str(r.data['level']))
-        self.teacher.teacher_profile.levels.add(self.l4)
+        # Ses niveaux sont [5e] : il peut quand même ouvrir une classe de 4e,
+        # et la 4e rejoint alors ses niveaux enseignés.
         self.assertEqual(self.create(name='4A', level=self.l4.id).status_code, 201)
+        self.assertEqual(set(self.teacher.teacher_profile.levels.all()), {self.l4, self.l5})
+        # Il peut lire toutes les étapes et tous les niveaux pour choisir.
+        stages = self.client.get(reverse('stage-list')).data
+        levels = self.client.get(reverse('level-list')).data
+        stages = stages['results'] if isinstance(stages, dict) else stages
+        levels = levels['results'] if isinstance(levels, dict) else levels
+        self.assertEqual([row['code'] for row in stages], ['PRIM'])
+        self.assertEqual([row['code'] for row in levels], ['PRIM-4', 'PRIM-5'])
 
     def test_update_and_delete_own_class(self):
         from .models import Classroom
         classroom_id = self.create().data['id']
         detail = reverse('classroom-detail', kwargs={'pk': classroom_id})
-        self.teacher.teacher_profile.levels.add(self.l4)
         r = self.client.patch(detail, {'name': '5A bis', 'school': 'مدرسة الأمل', 'level': self.l4.id}, format='json')
         self.assertEqual(r.status_code, 200, r.data)
+        self.assertIn(self.l4, self.teacher.teacher_profile.levels.all())
         self.assertEqual((r.data['name'], r.data['school'], r.data['level']), ('5A bis', 'مدرسة الأمل', self.l4.id))
 
         # Avec un élève : niveau figé et suppression refusée.

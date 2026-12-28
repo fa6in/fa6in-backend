@@ -273,14 +273,8 @@ class TeacherClassroomSerializer(ClassroomSerializer):
         read_only_fields = ['created_at']
 
     def validate_level(self, level):
-        teacher = self.context['request'].user
-        profile = getattr(teacher, 'teacher_profile', None)
-        levels = set(profile.levels.values_list('id', flat=True)) if profile else set()
-        if levels and level.id not in levels:
-            raise serializers.ValidationError(
-                "Ce niveau ne fait pas partie des niveaux que vous enseignez "
-                "(ajoutez-le d'abord à votre profil)."
-            )
+        # Tout niveau est permis : il est ajouté aux niveaux enseignés du
+        # professeur à l'enregistrement (ClassroomViewSet.perform_create/update).
         if self.instance is not None and level.id != self.instance.level_id and self.instance.students.exists():
             raise serializers.ValidationError(
                 "Impossible de changer le niveau d'une classe qui a des élèves : "

@@ -16,6 +16,9 @@ de code, par le couple (niveau, nom). Trouvé : mis à jour ; sinon : créé.
 Rien n'est supprimé. Pour une matière, une couleur, une icône ou un état
 vide garde la valeur actuelle (à la création : #1B7F5C, book, active).
 
+Export : export_workbook() produit le même fichier, avec les données
+actuelles seulement (GET /api/curriculum/export/).
+
 Tout ou rien : toutes les lignes sont vérifiées avant d'écrire ; à la
 moindre erreur, rien n'est enregistré et les erreurs sont renvoyées avec
 la feuille et le numéro de ligne Excel.
@@ -403,40 +406,60 @@ def import_curriculum(file, dry_run=False):
 import_stages_and_levels = import_curriculum
 
 
-def template_workbook():
-    """Modèle .xlsx à remplir, avec les étapes, niveaux et matières actuels comme exemples."""
+def _curriculum_workbook(with_examples):
+    """
+    Classeur à 3 feuilles (المراحل، السنوات، المواد) au format de l'import,
+    rempli avec les données actuelles. Avec with_examples, une feuille vide
+    reçoit des lignes d'exemple (modèle) ; sinon elle ne garde que l'en-tête.
+    """
     workbook = Workbook()
     bold = Font(bold=True, color='FFFFFF')
     fill = PatternFill('solid', fgColor='0F5C47')
 
-    def sheet(ws, columns, rows):
+    def sheet(ws, columns, rows, examples):
         ws.sheet_view.rightToLeft = True
         ws.append([TEMPLATE_HEADERS[c] for c in columns])
         for cell in ws[1]:
             cell.font, cell.fill = bold, fill
-        for row in rows:
+        ws.freeze_panes = 'A2'
+        for row in rows or (examples if with_examples else []):
             ws.append(row)
         for index, _c in enumerate(columns, start=1):
             ws.column_dimensions[ws.cell(row=1, column=index).column_letter].width = 28
 
-    stages = list(Stage.objects.order_by('order_index'))
-    levels = list(Level.objects.select_related('stage'))
+    stages = Stage.objects.order_by('order_index', 'code')
+    levels = Level.objects.select_related('stage').order_by('stage__order_index', 'stage__code', 'order_index', 'code')
+    # Matières dans l'ordre de création (= ordre des lignes du fichier importé).
+    subjects = Subject.objects.select_related('level__stage').order_by(
+        'level__stage__order_index', 'level__order_index', 'level__code', 'id')
+
     stage_ws = workbook.active
     stage_ws.title = 'المراحل'
     sheet(stage_ws, STAGE_COLUMNS,
-          [[s.code, s.name, s.order_index, s.description or ''] for s in stages]
-          or [['PRIM', 'المرحلة الابتدائية', 1, ''], ['COL', 'المرحلة الإعدادية', 2, '']])
-    level_ws = workbook.create_sheet('السنوات')
-    sheet(level_ws, LEVEL_COLUMNS,
-          [[lv.stage.code, lv.code, lv.name, lv.order_index, lv.description or ''] for lv in levels]
-          or [['PRIM', 'PRIM-1', 'السنة الأولى ابتدائي', 1, ''], ['PRIM', 'PRIM-2', 'السنة الثانية ابتدائي', 2, '']])
-    subjects = list(Subject.objects.select_related('level').order_by('level__stage__order_index', 'level__order_index', 'name'))
-    subject_ws = workbook.create_sheet('المواد')
-    sheet(subject_ws, SUBJECT_COLUMNS,
+          [[s.code, s.name, s.order_index, s.description or ''] for s in stages],
+          [['PRIM', 'المرحلة الابتدائية', 1, ''], ['COL', 'المرحلة الإعدادية', 2, '']])
+    sheet(workbook.create_sheet('السنوات'), LEVEL_COLUMNS,
+          [[lv.stage.code, lv.code, lv.name, lv.order_index, lv.description or ''] for lv in levels],
+          [['PRIM', 'PRIM-1', 'السنة الأولى ابتدائي', 1, ''], ['PRIM', 'PRIM-2', 'السنة الثانية ابتدائي', 2, '']])
+    sheet(workbook.create_sheet('المواد'), SUBJECT_COLUMNS,
           [[sub.level.code, sub.name, sub.description or '', sub.color or '', sub.icon or '', 1 if sub.is_active else 0]
-           for sub in subjects]
-          or [['PRIM-1', 'الرياضيات', '', DEFAULT_SUBJECT_COLOR, DEFAULT_SUBJECT_ICON, 1],
-              ['PRIM-1', 'اللغة العربية', '', '#3B82C4', DEFAULT_SUBJECT_ICON, 1]])
+           for sub in subjects],
+          [['PRIM-1', 'الرياضيات', '', DEFAULT_SUBJECT_COLOR, DEFAULT_SUBJECT_ICON, 1],
+           ['PRIM-1', 'اللغة العربية', '', '#3B82C4', DEFAULT_SUBJECT_ICON, 1]])
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def template_workbook():
+    """Modèle .xlsx à remplir : données actuelles, ou lignes d'exemple si une feuille est vide."""
+    return _curriculum_workbook(with_examples=True)
+
+
+def export_workbook():
+    """
+    Export .xlsx des étapes, niveaux et matières actuels (aucune ligne
+    d'exemple), au format de l'import : le fichier peut être modifié puis
+    réimporté tel quel.
+    """
+    return _curriculum_workbook(with_examples=False)

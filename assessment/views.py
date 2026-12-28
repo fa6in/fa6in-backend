@@ -324,7 +324,12 @@ class UnitActivitiesView(APIView):
     permission_classes = [IsTeacherOrAdmin]
 
     def get(self, request, unit_id):
-        unit = get_object_or_404(Unit, pk=unit_id)
+        from curriculum.ownership import is_teacher
+
+        units = Unit.objects.all()
+        if is_teacher(request.user):
+            units = units.filter(created_by=request.user)  # seulement son contenu
+        unit = get_object_or_404(units, pk=unit_id)
         chunks = (
             Chunk.objects
             .filter(skill__goal__lesson__unit=unit)

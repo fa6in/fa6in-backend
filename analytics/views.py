@@ -727,6 +727,13 @@ class TeacherDashboardUnitsPerformanceView(APIView):
 
     def get(self, request):
         units = Unit.objects.select_related('subject').all()
+        if request.user.role == User.Role.TEACHER:
+            # Ses unités, et les unités communes (sans classe) des niveaux de ses
+            # classes (celles que ses élèves voient) ; pas les unités réservées à d'autres classes.
+            levels = request.user.teaching_classrooms.values('level_id')
+            units = units.filter(
+                Q(created_by=request.user) | (Q(classrooms__isnull=True) & Q(subject__level_id__in=levels))
+            ).distinct()
         subject_id = request.query_params.get('subject')
         if subject_id:
             units = units.filter(subject_id=subject_id)

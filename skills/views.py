@@ -7,6 +7,7 @@ from rest_framework import viewsets, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from curriculum.ownership import TeacherOwnContentMixin, is_teacher
 from curriculum.views import IsTeacherOrAdminOrReadOnly
 from .models import Skill, Prerequisite, Chunk
 from .serializers import (
@@ -17,7 +18,9 @@ from .serializers import (
 )
 
 
-class SkillViewSet(viewsets.ModelViewSet):
+class SkillViewSet(TeacherOwnContentMixin, viewsets.ModelViewSet):
+    owner_path = 'goal__lesson__unit__created_by'
+    parent_fields = ('goal',)
     queryset = Skill.objects.select_related('goal').prefetch_related('chunks', 'prerequisites_required').all()
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     filterset_fields = ['goal', 'goal__lesson', 'goal__lesson__unit', 'skill_type', 'difficulty']
@@ -72,6 +75,9 @@ class SkillViewSet(viewsets.ModelViewSet):
         linked = set(skill.prerequisites_required.values_list('prerequisite_id', flat=True))
 
         qs = Skill.objects.exclude(pk=skill.pk).select_related('goal__lesson__unit')
+        if is_teacher(request.user):
+            # Seulement ses propres skills : il ne voit pas le contenu des autres.
+            qs = qs.filter(goal__lesson__unit__created_by=request.user)
         search = request.query_params.get('search')
         if search:
             qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search))
@@ -97,14 +103,18 @@ class SkillViewSet(viewsets.ModelViewSet):
         ])
 
 
-class PrerequisiteViewSet(viewsets.ModelViewSet):
+class PrerequisiteViewSet(TeacherOwnContentMixin, viewsets.ModelViewSet):
+    owner_path = 'skill__goal__lesson__unit__created_by'
+    parent_fields = ('skill', 'prerequisite')
     queryset = Prerequisite.objects.select_related('skill', 'prerequisite').all()
     serializer_class = PrerequisiteSerializer
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     filterset_fields = ['skill', 'prerequisite', 'skill__goal__lesson']
 
 
-class ChunkViewSet(viewsets.ModelViewSet):
+class ChunkViewSet(TeacherOwnContentMixin, viewsets.ModelViewSet):
+    owner_path = 'skill__goal__lesson__unit__created_by'
+    parent_fields = ('skill',)
     queryset = Chunk.objects.select_related('skill').all()
     serializer_class = ChunkSerializer
     permission_classes = [IsTeacherOrAdminOrReadOnly]

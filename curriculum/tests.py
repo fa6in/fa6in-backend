@@ -120,7 +120,8 @@ class LessonPublishRuleTestCase(APITestCase):
         stage = Stage.objects.create(name='الابتدائية', code='PRIM', order_index=1)
         level = Level.objects.create(stage=stage, name='السنة 1', code='PRIM-1', order_index=1)
         subject = Subject.objects.create(level=level, name='الرياضيات')
-        unit = Unit.objects.create(subject=subject, code='U01', title='الكسور')
+        # L'enseignant est l'auteur de l'unité : il ne travaille que sur son contenu.
+        unit = Unit.objects.create(subject=subject, code='U01', title='الكسور', created_by=self.teacher)
         self.lesson = Lesson.objects.create(unit=unit, code='U01-L01', title='مقارنة الكسور')
         self.client.force_authenticate(self.teacher)
 
@@ -195,7 +196,7 @@ class UnitSectionsTestCase(APITestCase):
         stage = Stage.objects.create(name='الابتدائية', code='PRIM', order_index=1)
         level = Level.objects.create(stage=stage, name='السنة 1', code='PRIM-1', order_index=1)
         subject = Subject.objects.create(level=level, name='الرياضيات')
-        self.unit = Unit.objects.create(subject=subject, code='U01', title='الكسور')
+        self.unit = Unit.objects.create(subject=subject, code='U01', title='الكسور', created_by=self.teacher)
         Lesson.objects.create(unit=self.unit, code='U01-L01', title='مقارنة الكسور', order_index=1)
         Lesson.objects.create(unit=self.unit, code='U01-L02', title='جمع الكسور', order_index=2)
         self.client.force_authenticate(self.teacher)
@@ -360,3 +361,141 @@ class StageLevelExcelImportTestCase(APITestCase):
         found = {(e['row'], e['field']) for e in r.data['errors'] if e['sheet'] == 'المواد'}
         self.assertEqual(found, {(2, 'level_code'), (3, 'color'), (4, 'is_active'), (6, 'name'), (7, 'name')}, r.data['errors'])
         self.assertFalse(Subject.objects.exists())
+
+    def test_export_current_data_then_reimport_unchanged(self):
+        from io import BytesIO
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from openpyxl import load_workbook
+
+        url = reverse('curriculum-export')
+        col = Stage.objects.create(name='الإعدادي', code='COL', order_index=2)
+        p2 = Level.objects.create(stage=self.prim, name='الثانية', code='P2', order_index=2)
+        Level.objects.create(stage=self.prim, name='الأولى', code='P1', order_index=1)
+        Level.objects.create(stage=col, name='الأولى إعدادي', code='C1', order_index=1)
+        Subject.objects.create(level=p2, name='الرياضيات', color='#123456', icon='calc', is_active=False)
+
+        # Réservé à l'administrateur.
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.client.force_authenticate(self.teacher)
+        self.assertEqual(self.client.get(url).status_code, 403)
+
+        self.client.force_authenticate(self.admin)
+        r = self.client.get(url)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('attachment; filename="curriculum-', r['Content-Disposition'])
+        wb = load_workbook(BytesIO(r.content))
+        self.assertEqual(wb.sheetnames, ['المراحل', 'السنوات', 'المواد'])
+        rows = {ws.title: [list(row) for row in ws.iter_rows(min_row=2, values_only=True)] for ws in wb.worksheets}
+        self.assertEqual([r[0] for r in rows['المراحل']], ['PRIM', 'COL'])          # triées par ordre
+        self.assertEqual([r[1] for r in rows['السنوات']], ['P1', 'P2', 'C1'])       # par étape puis ordre
+        self.assertEqual(rows['المواد'], [['P2', 'الرياضيات', None, '#123456', 'calc', 0]])
+
+        # Réimporté tel quel : rien ne change.
+        file = SimpleUploadedFile('export.xlsx', r.content)
+        imported = self.client.post(reverse('curriculum-import') + '?dry_run=1', {'file': file}, format='multipart')
+        self.assertEqual(imported.status_code, 200, imported.data)
+        for part in ('stages', 'levels', 'subjects'):
+            self.assertEqual((imported.data[part]['created'], imported.data[part]['updated']), (0, 0), part)
+
+    def test_export_of_empty_curriculum_has_headers_only(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        Stage.objects.all().delete()
+        self.client.force_authenticate(self.admin)
+        wb = load_workbook(BytesIO(self.client.get(reverse('curriculum-export')).content))
+        # Pas de lignes d'exemple, contrairement au modèle.
+        self.assertEqual([ws.max_row for ws in wb.worksheets], [1, 1, 1])
+
+
+class TeacherSeesOnlyOwnContentTestCase(APITestCase):
+    """
+    « محتواي » : chaque enseignant ne voit et ne modifie que le contenu qu'il a
+    ajouté (ses unités et tout ce qu'elles contiennent) ; l'admin voit tout.
+    """
+
+    def setUp(self):
+        from skills.models import Chunk, Prerequisite, Skill
+
+        self.sarah = make_user('sarah', User.Role.TEACHER)
+        self.salem = make_user('salem', User.Role.TEACHER)
+        self.admin = make_user('boss', User.Role.ADMIN)
+        stage = Stage.objects.create(name='الابتدائية', code='PRIM', order_index=1)
+        level = Level.objects.create(stage=stage, name='السنة 5', code='PRIM-5', order_index=5)
+        self.subject = Subject.objects.create(level=level, name='الرياضيات')
+
+        def content(teacher, code):
+            unit = Unit.objects.create(subject=self.subject, code=code, title=f'وحدة {teacher.username}',
+                                       created_by=teacher)
+            lesson = Lesson.objects.create(unit=unit, code=f'{code}-L01', title='درس')
+            goal = Goal.objects.create(lesson=lesson, goal_type='conceptual', title='هدف')
+            skill = Skill.objects.create(goal=goal, code=f'SK-{code}-C01', name=f'مهارة {code}',
+                                         skill_type='conceptual')
+            skill2 = Skill.objects.create(goal=goal, code=f'SK-{code}-C02', name=f'مهارة 2 {code}',
+                                          skill_type='conceptual')
+            chunk = Chunk.objects.create(skill=skill, code=f'CH-{code}-01', chunk_type='rule', content='قاعدة')
+            Prerequisite.objects.create(skill=skill2, prerequisite=skill)
+            return {'unit': unit, 'lesson': lesson, 'goal': goal, 'skill': skill, 'skill2': skill2, 'chunk': chunk}
+
+        self.mine = content(self.sarah, 'U01')
+        self.theirs = content(self.salem, 'U02')
+
+    @staticmethod
+    def ids(response):
+        data = response.data['results'] if isinstance(response.data, dict) else response.data
+        return sorted(row['id'] for row in data)
+
+    def test_lists_show_only_own_content(self):
+        self.client.force_authenticate(self.sarah)
+        m = self.mine
+        for name, obj in (('unit-list', m['unit']), ('lesson-list', m['lesson']), ('goal-list', m['goal']),
+                          ('chunk-list', m['chunk'])):
+            self.assertEqual(self.ids(self.client.get(reverse(name))), [obj.id], name)
+        self.assertEqual(self.ids(self.client.get(reverse('skill-list'))), sorted([m['skill'].id, m['skill2'].id]))
+        self.assertEqual(len(self.ids(self.client.get(reverse('prerequisite-list')))), 1)
+        # L'administrateur voit tout.
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(len(self.ids(self.client.get(reverse('unit-list')))), 2)
+
+    def test_other_teacher_content_is_unreachable(self):
+        self.client.force_authenticate(self.sarah)
+        t = self.theirs
+        # Lecture / modification / suppression : 404, rien ne change.
+        self.assertEqual(self.client.get(reverse('unit-detail', kwargs={'pk': t['unit'].id})).status_code, 404)
+        self.assertEqual(self.client.patch(reverse('lesson-detail', kwargs={'pk': t['lesson'].id}),
+                                           {'title': 'x'}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(reverse('skill-detail', kwargs={'pk': t['skill'].id})).status_code, 404)
+        self.assertEqual(self.client.get(reverse('chunk-detail', kwargs={'pk': t['chunk'].id})).status_code, 404)
+        self.assertEqual(self.client.post(reverse('lesson-publish', kwargs={'pk': t['lesson'].id})).status_code, 404)
+        self.assertTrue(skill_exists(t['skill'].id))
+        # Créer sous le contenu d'un autre : 403.
+        r = self.client.post(reverse('lesson-list'), {'unit': t['unit'].id, 'code': 'U02-L09', 'title': 'x'},
+                             format='json')
+        self.assertEqual(r.status_code, 403)
+        r = self.client.post(reverse('chunk-list'), {'skill': t['skill'].id, 'code': 'CH-X', 'chunk_type': 'rule',
+                                                     'content': 'x'}, format='json')
+        self.assertEqual(r.status_code, 403)
+        # Prérequis vers une skill d'un autre enseignant : 403.
+        r = self.client.post(reverse('prerequisite-list'), {'skill': self.mine['skill2'].id,
+                                                            'prerequisite': t['skill'].id}, format='json')
+        self.assertEqual(r.status_code, 403)
+        # Candidats prérequis : seulement ses skills.
+        r = self.client.get(reverse('skill-prerequisite-candidates', kwargs={'pk': self.mine['skill2'].id}))
+        self.assertEqual({c['id'] for c in r.data}, {self.mine['skill'].id})
+        # Activités d'unité : seulement la sienne.
+        self.assertEqual(self.client.get(reverse('unit-activities', kwargs={'unit_id': t['unit'].id})).status_code, 404)
+        self.assertEqual(self.client.get(reverse('unit-activities', kwargs={'unit_id': self.mine['unit'].id})).status_code, 200)
+
+    def test_next_code_is_unique_across_teachers(self):
+        self.client.force_authenticate(self.sarah)
+        r = self.client.get(reverse('unit-next-code'))
+        self.assertEqual(r.data['code'], 'U03')  # U02 (salem) compte aussi, sans être visible
+        r = self.client.post(reverse('unit-list'), {'subject': self.subject.id, 'code': r.data['code'], 'title': 'جديدة'},
+                             format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(Unit.objects.get(code='U03').created_by, self.sarah)
+
+
+def skill_exists(pk):
+    from skills.models import Skill
+    return Skill.objects.filter(pk=pk).exists()

@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 from skills.publishing import lesson_publication_checks
 from users.models import User
 from .models import Stage, Level, Subject, Unit, Lesson, Goal
+from .ownership import TeacherOwnContentMixin
 from .serializers import (
     StageSerializer,
     LevelSerializer,
@@ -54,14 +55,14 @@ class PublicReadMixin:
 
 
 class StageViewSet(PublicReadMixin, viewsets.ModelViewSet):
-    queryset = Stage.objects.all()
+    queryset = Stage.objects.order_by('order_index', 'code')
     serializer_class = StageSerializer
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     search_fields = ['name', 'code']
 
 
 class LevelViewSet(PublicReadMixin, viewsets.ModelViewSet):
-    queryset = Level.objects.select_related('stage').all()
+    queryset = Level.objects.select_related('stage').order_by('stage__order_index', 'order_index', 'code')
     serializer_class = LevelSerializer
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     filterset_fields = ['stage']
@@ -76,7 +77,8 @@ class SubjectViewSet(viewsets.ModelViewSet):
     search_fields = ['name']
 
 
-class UnitViewSet(viewsets.ModelViewSet):
+class UnitViewSet(TeacherOwnContentMixin, viewsets.ModelViewSet):
+    owner_path = 'created_by'
     queryset = Unit.objects.select_related('subject', 'created_by').prefetch_related('classrooms').all()
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     filterset_fields = ['subject', 'is_published', 'classrooms']
@@ -122,6 +124,25 @@ class UnitViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
 
+    @action(detail=False, methods=['get'])
+    def next_code(self, request):
+        """
+        GET /api/curriculum/units/next_code/?prefix=U
+        Prochain code d'unité libre dans toute l'application (les codes sont
+        uniques alors qu'un enseignant ne voit que ses unités). Ne révèle que
+        le code, pas le contenu des autres enseignants.
+        """
+        import re
+
+        prefix = (request.query_params.get('prefix') or 'U').strip()[:10] or 'U'
+        pattern = re.compile(rf'^{re.escape(prefix)}(\d+)$')
+        numbers = [
+            int(m.group(1)) for code in Unit.objects.filter(code__startswith=prefix).values_list('code', flat=True)
+            if (m := pattern.match(code))
+        ]
+        width = 2
+        return Response({'code': f"{prefix}{str((max(numbers) if numbers else 0) + 1).zfill(width)}"})
+
     @action(detail=True, methods=['post'])
     def publish(self, request, pk=None):
         """
@@ -150,7 +171,9 @@ class UnitViewSet(viewsets.ModelViewSet):
         return Response(LessonListSerializer(lessons, many=True).data)
 
 
-class LessonViewSet(viewsets.ModelViewSet):
+class LessonViewSet(TeacherOwnContentMixin, viewsets.ModelViewSet):
+    owner_path = 'unit__created_by'
+    parent_fields = ('unit',)
     queryset = Lesson.objects.select_related('unit').prefetch_related('goals').all()
     permission_classes = [IsTeacherOrAdminOrReadOnly]
     filterset_fields = ['unit', 'is_published']
@@ -192,7 +215,9 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response(LessonDetailSerializer(lesson).data)
 
 
-class GoalViewSet(viewsets.ModelViewSet):
+class GoalViewSet(TeacherOwnContentMixin, viewsets.ModelViewSet):
+    owner_path = 'lesson__unit__created_by'
+    parent_fields = ('lesson',)
     queryset = Goal.objects.select_related('lesson').all()
     serializer_class = GoalSerializer
     permission_classes = [IsTeacherOrAdminOrReadOnly]
@@ -248,4 +273,25 @@ class StageLevelTemplateView(APIView):
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         )
         response['Content-Disposition'] = 'attachment; filename="curriculum.xlsx"'
+        return response
+
+
+class CurriculumExportView(APIView):
+    """
+    GET /api/curriculum/export/ -> .xlsx des المراحل، السنوات et المواد actuels
+    (administrateur). Même format que l'import : modifiable puis réimportable.
+    """
+    permission_classes = [IsSystemAdmin]
+
+    def get(self, request):
+        from django.utils import timezone
+        from .excel_import import export_workbook
+
+        response = HttpResponse(
+            export_workbook(),
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        filename = f"curriculum-{timezone.localdate():%Y-%m-%d}.xlsx"
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        response['Access-Control-Expose-Headers'] = 'Content-Disposition'
         return response

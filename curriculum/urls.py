@@ -10,6 +10,7 @@ from .views import (
     GoalViewSet,
     StageLevelImportView,
     StageLevelTemplateView,
+    CurriculumExportView,
 )
 
 # On utilise as_view() pour chaque action (list, create, retrieve, update, partial_update, destroy)
@@ -21,6 +22,8 @@ urlpatterns = [
     # Import Excel des étapes, niveaux et matières (administrateur)
     path('import/', StageLevelImportView.as_view(), name='curriculum-import'),
     path('import/template/', StageLevelTemplateView.as_view(), name='curriculum-import-template'),
+    # Export Excel des données actuelles, même format (réimportable)
+    path('export/', CurriculumExportView.as_view(), name='curriculum-export'),
     # Anciennes adresses (étapes + niveaux), même vue.
     path('import/stages-levels/', StageLevelImportView.as_view(), name='stage-level-import'),
     path('import/stages-levels/template/', StageLevelTemplateView.as_view(), name='stage-level-template'),
@@ -43,6 +46,8 @@ urlpatterns = [
         'get': 'list',
         'post': 'create'
     }), name='unit-list'),
+    # Prochain code d'unité libre (les codes sont uniques dans toute l'application).
+    path('units/next_code/', UnitViewSet.as_view({'get': 'next_code'}), name='unit-next-code'),
     path('units/<int:pk>/', UnitViewSet.as_view({
         'get': 'retrieve',
         'put': 'update',

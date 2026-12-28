@@ -450,6 +450,13 @@ class ClassroomViewSet(viewsets.ModelViewSet):
         profile, _created = TeacherProfile.objects.get_or_create(user=teacher)
         profile.levels.add(classroom.level)
 
+    def perform_update(self, serializer):
+        classroom = serializer.save()
+        if self._is_teacher():
+            # Nouveau niveau de la classe : il rejoint les niveaux enseignés.
+            profile, _created = TeacherProfile.objects.get_or_create(user=self.request.user)
+            profile.levels.add(classroom.level)
+
     def perform_destroy(self, instance):
         if self._is_teacher() and instance.students.exists():
             raise ValidationError({'detail': (

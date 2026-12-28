@@ -20,8 +20,10 @@ Pour chaque fonctionnalité, il donne les API, leur déroulement et la manière 
 | L'enseignant crée des élèves dans sa classe, avec l'étape et le niveau | `POST /api/auth/classrooms/{id}/create-students/` | §3.1 |
 | Définir le ou les niveaux qu'enseigne un enseignant | `POST /api/auth/register/`, `PATCH /api/auth/teacher-profiles/{id}/`, `PATCH /api/auth/users/{id}/` | §3.2 |
 | Importer la liste des étapes, niveaux et matières (Excel) | `GET /api/curriculum/import/template/`, `POST /api/curriculum/import/` | §7 |
+| Exporter les étapes, niveaux et matières (Excel) | `GET /api/curriculum/export/` | §7 |
 | Unité destinée à une classe (matière + classe) | `POST /api/curriculum/units/` avec `classrooms` | §8 |
 | L'enseignant crée, modifie ou supprime sa classe | `POST/PATCH/DELETE /api/auth/classrooms/` | §3.3 |
+| Chaque enseignant ne voit que son contenu (« محتواي ») | `/api/curriculum/units|lessons|goals/`, `/api/skills/skills|chunks|prerequisites/`, `GET /api/curriculum/units/next_code/` | §8 bis |
 
 ---
 
@@ -84,6 +86,7 @@ Fichiers : `assessment/decision.py`, `assessment/views.py`, `assessment/catchup.
 ### Règles
 1. **Une skill non maîtrisée renvoie l'élève aux exercices**, quel que soit le type d'erreur : nouveau groupe d'exercices, puis intervention et vérification.
 2. **Si tous les exercices d'un groupe sont faux**, l'élève est renvoyé au **prérequis** de la skill.
+2 bis. **Si l'élève a fait tous les exercices de la skill sans la maîtriser**, il est renvoyé **automatiquement au prérequis** (motif : « أنهيت جميع تمارين هذه المهارة دون إتقانها… »). Quand le prérequis est maîtrisé, il revient sur la skill avec un nouveau cycle d'exercices. S'il n'y a aucun prérequis non maîtrisé, il recommence les exercices et l'enseignant reçoit `NO_PREREQ`.
 3. **L'élève peut passer le prérequis** et aller vers une autre skill. Le retour est alors marqué `skipped`. S'il revient plus tard sur la skill, un nouveau cycle commence.
 4. **Les prérequis ne verrouillent pas les skills** : une skill reste ouverte même si son prérequis n'est pas maîtrisé.
 5. **Chaînage limité** : au-delà de `max_prereq_depth` retours en chaîne, il n'y a plus de nouveau retour et l'alerte `PREREQ_CHAIN` est envoyée à l'enseignant. S'il n'existe aucun prérequis adapté, l'alerte est `NO_PREREQ`.
@@ -131,6 +134,7 @@ Fichiers : `assessment/decision.py`, `assessment/views.py`, `assessment/catchup.
 next-action → exercices (groupe de 5) → answer × 5
    ├─ maîtrisée (≥ 80 %, ou 70 % en rattrapage) → skill suivante
    ├─ non maîtrisée, au moins 1 juste           → nouveau groupe, intervention, vérification
+   ├─ tous les exercices de la skill faits, non maîtrisée → redirect_to_prerequisite
    └─ 5/5 faux                                  → next-action renvoie redirect_to_prerequisite
           ├─ l'élève travaille le prérequis → une fois maîtrisé, retour à la skill
           └─ skip-prerequisite              → autre skill (alternative_skill)
@@ -273,7 +277,7 @@ Les niveaux enseignés servent à l'information et au filtrage dans l'administra
 | Champ | Obligatoire | Règle |
 |---|---|---|
 | `name` | oui | Unique parmi ses classes du même niveau (sans tenir compte de la casse ni des espaces) |
-| `level` | oui | Si l'enseignant a des niveaux enseignés (`TeacherProfile.levels`), ce doit être l'un d'eux. Sinon le niveau est accepté et ajouté à ses niveaux |
+| `level` | oui | N'importe quel niveau (choisi dans `GET /api/curriculum/stages/` puis `GET /api/curriculum/levels/?stage=<id>`, lisibles par l'enseignant). Il est ajouté automatiquement à ses niveaux enseignés (`TeacherProfile.levels`), à la création comme à la modification |
 | `school` | non | Par défaut, l'école de l'enseignant |
 | `teachers`, `students`, `wilaya` | — | **Ignorés** s'ils sont envoyés. L'enseignant devient le **seul enseignant** de la classe, la classe prend **sa wilaya**, et les élèves s'ajoutent ensuite (`create-students` / `add-students`) |
 
@@ -287,7 +291,6 @@ Les niveaux enseignés servent à l'information et au filtrage dans l'administra
 |---|---|
 | 400 `{"name": ["Vous avez déjà une classe avec ce nom pour ce niveau."]}` | Doublon |
 | 400 `{"name": ["Le nom de la classe est obligatoire."]}` | Nom vide |
-| 400 `{"level": ["Ce niveau ne fait pas partie des niveaux que vous enseignez (...)"]}` | Niveau hors de ses niveaux |
 | 400 `{"level": ["Impossible de changer le niveau d'une classe qui a des élèves : ..."]}` | Changement de niveau avec des élèves |
 | 400 `{"detail": "La classe a encore des élèves : ..."}` | Suppression d'une classe non vide |
 | 404 | Classe d'un autre enseignant |
@@ -399,7 +402,8 @@ Fichiers : `curriculum/excel_import.py`, `curriculum/views.py`, `curriculum/urls
 ### API
 | Méthode | Endpoint | Effet |
 |---|---|---|
-| GET | `/api/curriculum/import/template/` | Modèle `curriculum.xlsx` rempli avec les données actuelles |
+| GET | `/api/curriculum/import/template/` | Modèle `curriculum.xlsx` rempli avec les données actuelles (lignes d'exemple si une feuille est vide) |
+| GET | `/api/curriculum/export/` | **Export** `curriculum-AAAA-MM-JJ.xlsx` : les données actuelles seulement, même format (3 feuilles المراحل / السنوات / المواد), triées par ordre. Réimportable tel quel (0 création, 0 modification). Admin seul : 401 sans jeton, 403 pour un enseignant |
 | POST | `/api/curriculum/import/?dry_run=1` | Aperçu (multipart, champ `file`) : rien n'est enregistré |
 | POST | `/api/curriculum/import/` | Import réel |
 
@@ -455,7 +459,10 @@ Les anciennes adresses `/api/curriculum/import/stages-levels/` et `…/template/
 curl -H "Authorization: Bearer $TOKEN" -o curriculum.xlsx http://127.0.0.1:8000/api/curriculum/import/template/
 curl -H "Authorization: Bearer $TOKEN" -F "file=@curriculum.xlsx" "http://127.0.0.1:8000/api/curriculum/import/?dry_run=1"
 curl -H "Authorization: Bearer $TOKEN" -F "file=@curriculum.xlsx" http://127.0.0.1:8000/api/curriculum/import/
+curl -H "Authorization: Bearer $TOKEN" -o export.xlsx http://127.0.0.1:8000/api/curriculum/export/
 ```
+
+Tests : `curriculum.tests.StageLevelExcelImportTestCase.test_export_current_data_then_reimport_unchanged` et `test_export_of_empty_curriculum_has_headers_only`.
 
 ---
 
@@ -527,6 +534,54 @@ Contrôle effectué : si l'on désactive le filtre de visibilité dans `assessme
 
 ---
 
+## 8 bis. Chaque enseignant ne voit que son contenu (« محتواي »)
+
+Fichiers :
+- `curriculum/ownership.py` : la règle (`TeacherOwnContentMixin`) ;
+- `curriculum/views.py`, `skills/views.py` : son application aux viewsets ;
+- `assessment/views.py` : activités d'une unité ;
+- `analytics/views.py` : performance des unités.
+
+### Règle
+- Le contenu d'un enseignant, ce sont **ses unités** (`Unit.created_by` = lui) et **tout ce qu'elles contiennent** : leçons, objectifs, skills, chunks, prérequis.
+- **Enseignant** :
+  - les listes (`GET`) ne renvoient que son contenu ;
+  - le contenu d'un autre enseignant renvoie **404** en lecture, modification, suppression et publication ;
+  - **créer** un élément sous le contenu d'un autre renvoie **403** (« Ce contenu appartient à un autre enseignant… »).
+- **Administrateur et admin régional** : voient tout, comme avant.
+- **Élève** : rien ne change. Ce qu'il voit dépend de son parcours (niveau, classe, semaine, §8).
+- Une unité **sans auteur** (créée par l'administration ou dans l'admin Django) n'apparaît dans le contenu d'aucun enseignant. Seul l'administrateur la gère.
+
+| API | Ce que voit l'enseignant |
+|---|---|
+| `/api/curriculum/units/` | Ses unités |
+| `/api/curriculum/lessons/`, `/goals/` | Les leçons et objectifs de ses unités |
+| `/api/skills/skills/`, `/chunks/`, `/prerequisites/` | Les skills, chunks et prérequis de ses unités |
+| `/api/skills/skills/{id}/prerequisite_candidates/` | Seulement ses skills (un prérequis ne peut pas viser la skill d'un autre enseignant : 403) |
+| `/api/assessment/units/{id}/activities/` | Seulement ses unités (sinon 404) |
+| `/api/analytics/teacher-dashboard/units-performance/` | Ses unités, plus les unités communes (sans classe) des niveaux de ses classes, c'est-à-dire celles que ses élèves voient |
+
+### Nouveau : `GET /api/curriculum/units/next_code/?prefix=U`
+Les codes d'unité sont **uniques dans toute l'application**, mais un enseignant ne voit plus les unités des autres. Cette API donne le **prochain code libre**, sans rien révéler d'autre :
+```json
+{ "code": "U03" }
+```
+Les écrans de création manuelle (`StepUnit`) et d'import (`ImportUnitPage`) l'utilisent avant de créer une unité. Les codes des leçons, skills et chunks dérivent du code de l'unité, donc ils restent uniques aussi.
+
+### Tests : `curriculum.tests.TeacherSeesOnlyOwnContentTestCase`
+```bash
+DB_HOST= python manage.py test curriculum.tests.TeacherSeesOnlyOwnContentTestCase --noinput
+```
+Deux enseignantes, `sarah` (U01) et `salem` (U02), ont chacune une unité avec leçon, objectif, 2 skills, un chunk et un prérequis.
+
+| Test | Vérifie |
+|---|---|
+| `test_lists_show_only_own_content` | `sarah` ne voit que son unité, sa leçon, son objectif, ses skills, son chunk et son prérequis ; l'administrateur voit les 2 unités |
+| `test_other_teacher_content_is_unreachable` | Pour le contenu de `salem` : lecture, modification, suppression et publication renvoient 404 ; créer une leçon ou un chunk dessous renvoie 403 ; un prérequis vers sa skill renvoie 403 ; les candidats prérequis ne proposent que les skills de `sarah` ; les activités de l'unité de `salem` renvoient 404 |
+| `test_next_code_is_unique_across_teachers` | `next_code` renvoie `U03`, car U02 de `salem` compte même s'il est invisible ; `sarah` crée U03 et en est l'auteur |
+
+---
+
 ## 9. Administration Django
 
 | Écran | Ajouts |
@@ -553,5 +608,6 @@ Contrôle effectué : si l'on désactive le filtre de visibilité dans `assessme
 | `curriculum/excel_import.py` | Import et modèle Excel |
 | `curriculum/models.py`, `curriculum/serializers.py` | `Unit.classrooms` et ses contrôles (classe de l'enseignant, niveau de la matière) |
 | `assessment/path.py` | Visibilité des unités par classe (`visible_units`, `unit_is_visible`) |
+| `curriculum/ownership.py` | « محتواي » : chaque enseignant ne voit et ne modifie que son contenu |
 | `scripts/manual_test/` | `seed.py`, `smoke.py`, `answers.py`, `settings_test.py` |
 | `*/tests.py` | Tests automatiques (règles du moteur, enseignant, rattrapage, création d'élèves, import Excel, unités par classe) |
