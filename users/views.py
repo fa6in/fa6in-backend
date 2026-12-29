@@ -216,15 +216,29 @@ class RegisterView(generics.CreateAPIView):
     """
     POST /api/auth/register/
     Inscription publique (étudiant ou enseignant) + émission access/refresh JWT.
+
+    Appelée avec le jeton d'un admin (ou admin régional), elle se comporte
+    comme POST /api/auth/users/ : tous les rôles sont permis (un admin
+    régional ne crée pas d'admin système) et aucun jeton n'est émis pour le
+    nouveau compte (l'admin reste connecté).
     """
     queryset = User.objects.all()
     serializer_class = UserRegistrationSerializer
     permission_classes = [permissions.AllowAny]
 
+    def _by_admin(self):
+        user = self.request.user
+        return bool(user and user.is_authenticated and user.role in (User.Role.ADMIN, User.Role.REGIONAL_ADMIN))
+
+    def get_serializer_class(self):
+        return AdminUserCreateSerializer if self._by_admin() else UserRegistrationSerializer
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
+        if self._by_admin():
+            return Response({'user': UserSerializer(user).data}, status=status.HTTP_201_CREATED)
         return Response(
             {**_jwt_pair_for(user), 'user': UserSerializer(user).data},
             status=status.HTTP_201_CREATED,

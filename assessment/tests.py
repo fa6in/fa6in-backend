@@ -853,6 +853,30 @@ class AccountFlowTestCase(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
         self.assertEqual(User.objects.get(username='ahmed').student_profile.level, level)
 
+    def test_register_with_admin_token_creates_admin_roles(self):
+        payload = {'username': 'sidiR', 'email': 'sidiR@fatin.test', 'password': 'Passw0rd!2026',
+                   'password_confirm': 'Passw0rd!2026', 'first_name': 'Fatima', 'role': 'regional_admin'}
+        # Sans jeton, ou avec celui d'un enseignant : refusé.
+        self.assertEqual(self.client.post(reverse('register'), payload).status_code, status.HTTP_400_BAD_REQUEST)
+        self.client.force_authenticate(make_user('zeinab', User.Role.TEACHER))
+        self.assertEqual(self.client.post(reverse('register'), payload).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Avec le jeton d'un admin : créé, sans jeton émis pour le nouveau compte.
+        self.client.force_authenticate(make_user('boss', User.Role.ADMIN))
+        resp = self.client.post(reverse('register'), payload)
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
+        self.assertEqual(resp.data['user']['role'], 'regional_admin')
+        self.assertNotIn('access', resp.data)
+
+        # Un admin régional ne crée pas d'admin système.
+        self.client.force_authenticate(User.objects.get(username='sidiR'))
+        resp = self.client.post(reverse('register'), {**payload, 'username': 'x', 'email': 'x@fatin.test', 'role': 'admin'})
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_createsuperuser_gets_admin_role(self):
+        root = User.objects.create_superuser(username='root', email='root@fatin.test', password='x')
+        self.assertEqual(root.role, User.Role.ADMIN)
+
     def test_admin_creates_user_with_temporary_password(self):
         admin = make_user('boss', User.Role.ADMIN)
         teacher = make_user('zeinab', User.Role.TEACHER)

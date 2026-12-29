@@ -100,6 +100,13 @@ class User(AbstractUser):
         db_comment="École de rattachement",
     )
 
+    def save(self, *args, **kwargs):
+        # `createsuperuser` ne demande pas de rôle : sans cela, un superutilisateur
+        # aurait le rôle par défaut « student » et l'API le traiterait comme un élève.
+        if self._state.adding and self.is_superuser and self.role == self.Role.STUDENT:
+            self.role = self.Role.ADMIN
+        super().save(*args, **kwargs)
+
     # username / password / first_name / last_name / is_active / is_staff /
     # date_joined / last_login sont hérités de AbstractUser.
 
